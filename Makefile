@@ -1,6 +1,6 @@
 NAME        := HonestVinted
 BUILD       := build
-SOURCES     := src/Tweak.m src/HVRewriter.m
+SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m
 MIN_IOS     := 15.0
 
 IOS_SDK     := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)

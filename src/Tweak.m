@@ -18,7 +18,7 @@
 #import "HVRewriter.h"
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
-static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own config build skips injection
+static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
 
 static os_log_t HVLog(void) {
     static os_log_t log;
@@ -86,13 +86,12 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
     static NSURLSession *session;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gHVBuildingInnerConfig = YES;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-        cfg.protocolClasses = @[];
-        gHVBuildingInnerConfig = NO;
         cfg.URLCache = nil;
         cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        gHVBuildingInnerConfig = YES; // our sessionWithConfiguration: hook leaves this one alone
         session = [NSURLSession sessionWithConfiguration:cfg];
+        gHVBuildingInnerConfig = NO;
     });
     return session;
 }
@@ -206,58 +205,58 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
 
 #pragma mark - Hooks
 
-static IMP gOrigSetProtocolClasses;
+void HVInstallSideloadFixes(void);
 
-static void HVSetProtocolClasses(NSURLSessionConfiguration *self, SEL _cmd, NSArray *classes) {
-    NSArray *value = classes;
-    if (!gHVBuildingInnerConfig) {
-        Class proto = [HVURLProtocol class];
-        if (![value containsObject:proto]) {
-            value = [@[proto] arrayByAddingObjectsFromArray:value ?: @[]];
-        }
-    }
-    ((void (*)(id, SEL, NSArray *))gOrigSetProtocolClasses)(self, _cmd, value);
-}
-
-static void HVInjectProtocol(NSURLSessionConfiguration *cfg) {
-    if (!cfg || gHVBuildingInnerConfig) return;
-    NSArray *current = cfg.protocolClasses ?: @[];
-    if (![current containsObject:[HVURLProtocol class]]) {
-        cfg.protocolClasses = [@[[HVURLProtocol class]] arrayByAddingObjectsFromArray:current];
-    }
-}
-
-static void HVHookConfigFactory(SEL sel) {
-    Class meta = object_getClass([NSURLSessionConfiguration class]);
-    Method m = class_getInstanceMethod(meta, sel);
-    if (!m) return;
-    IMP orig = method_getImplementation(m);
-    IMP repl = imp_implementationWithBlock(^NSURLSessionConfiguration *(id cls) {
-        NSURLSessionConfiguration *cfg = ((NSURLSessionConfiguration * (*)(id, SEL))orig)(cls, sel);
-        HVInjectProtocol(cfg);
+/// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
+/// Background sessions do not support custom protocols, so they are left alone.
+static NSURLSessionConfiguration *HVConfigWithProtocol(NSURLSessionConfiguration *cfg) {
+    if (!cfg || gHVBuildingInnerConfig || cfg.identifier.length) return cfg;
+    @try {
+        NSArray *current = cfg.protocolClasses ?: @[];
+        if ([current containsObject:[HVURLProtocol class]]) return cfg;
+        NSURLSessionConfiguration *copy = [cfg copy];
+        copy.protocolClasses = [@[[HVURLProtocol class]] arrayByAddingObjectsFromArray:current];
+        return copy;
+    } @catch (NSException *e) {
+        os_log_error(HVLog(), "could not add protocol: %{public}@", e.reason);
         return cfg;
-    });
-    method_setImplementation(m, repl);
+    }
 }
 
-static void HVHookSetter(void) {
-    SEL sel = @selector(setProtocolClasses:);
-    // The concrete configuration class may override the setter; hook whichever
-    // implementation instances actually use.
-    gHVBuildingInnerConfig = YES;
-    Class concrete = [[NSURLSessionConfiguration defaultSessionConfiguration] class];
-    gHVBuildingInnerConfig = NO;
-    Method m = class_getInstanceMethod(concrete ?: [NSURLSessionConfiguration class], sel);
-    if (!m) return;
-    gOrigSetProtocolClasses = method_setImplementation(m, (IMP)HVSetProtocolClasses);
+static void HVHookSessionFactories(void) {
+    Class cls = [NSURLSession class];
+
+    SEL sel3 = @selector(sessionWithConfiguration:delegate:delegateQueue:);
+    Method m3 = class_getClassMethod(cls, sel3);
+    if (m3) {
+        IMP orig3 = method_getImplementation(m3);
+        method_setImplementation(m3, imp_implementationWithBlock(^NSURLSession *(id cls, NSURLSessionConfiguration *cfg,
+                                                                                 id delegate, NSOperationQueue *queue) {
+            return ((NSURLSession * (*)(id, SEL, id, id, id))orig3)(cls, sel3, HVConfigWithProtocol(cfg), delegate, queue);
+        }));
+    }
+
+    SEL sel1 = @selector(sessionWithConfiguration:);
+    Method m1 = class_getClassMethod(cls, sel1);
+    if (m1) {
+        IMP orig1 = method_getImplementation(m1);
+        method_setImplementation(m1, imp_implementationWithBlock(^NSURLSession *(id cls, NSURLSessionConfiguration *cfg) {
+            return ((NSURLSession * (*)(id, SEL, id))orig1)(cls, sel1, HVConfigWithProtocol(cfg));
+        }));
+    }
 }
 
 __attribute__((constructor)) static void HVInit(void) {
     @autoreleasepool {
-        [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession / NSURLConnection
-        HVHookSetter();
-        HVHookConfigFactory(@selector(defaultSessionConfiguration));
-        HVHookConfigFactory(@selector(ephemeralSessionConfiguration));
-        os_log(HVLog(), "Honest Vinted loaded — feed prices now include buyer protection + cheapest postage");
+        // Crash fixes first, and independent of the price feature.
+        HVInstallSideloadFixes();
+
+        @try {
+            [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
+            HVHookSessionFactories();                           // every other session
+            os_log(HVLog(), "Honest Vinted loaded — feed prices include buyer protection + cheapest postage");
+        } @catch (NSException *e) {
+            os_log_error(HVLog(), "Honest Vinted failed to install: %{public}@", e.reason);
+        }
     }
 }
