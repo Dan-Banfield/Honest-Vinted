@@ -16,6 +16,7 @@
 #import <objc/runtime.h>
 #import <os/log.h>
 #import "HVRewriter.h"
+#import "HVDiagnostics.h"
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
 static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
@@ -98,18 +99,145 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
     if ([NSURLProtocol propertyForKey:kHVHandledKey inRequest:request]) return NO;
-    NSString *method = request.HTTPMethod ?: @"GET";
-    if (![method isEqualToString:@"GET"]) return NO;
     NSURL *url = request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return NO;
-    if (!HVIsVintedAPIHost(url.host ?: @"")) return NO;
-    if (!HVPathLooksRelevant(url.path ?: @"")) return NO;
-    return !HVDisabled();
+    NSString *method = request.HTTPMethod ?: @"GET";
+    NSString *reason = nil;
+    if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
+    else if (![method isEqualToString:@"GET"]) reason = @"method";
+    else if (!HVPathLooksRelevant(url.path ?: @"")) reason = @"path";
+    else if (HVDisabled()) reason = @"disabled";
+    HVDiagSawRequest(request, reason == nil, reason);
+    return reason == nil;
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
     return request;
+}
+
+#pragma mark Postage lookup for listings the feed sent without it
+
+static NSString *const kHVPricingPath = @"/pricing/public/api/v1/order/services";
+static NSDate *gHVFallbackBlockedUntil;
+static NSUInteger gHVFallbackConsecutiveFailures;
+static NSMutableSet<NSString *> *gHVFallbackTried;
+static NSLock *gHVFallbackLock;
+
++ (NSURLSession *)fallbackSession {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.URLCache = nil;
+        cfg.timeoutIntervalForRequest = 4;
+        cfg.HTTPMaximumConnectionsPerHost = 4;
+        gHVBuildingInnerConfig = YES;
+        session = [NSURLSession sessionWithConfiguration:cfg];
+        gHVBuildingInnerConfig = NO;
+        gHVFallbackTried = [NSMutableSet new];
+        gHVFallbackLock = [NSLock new];
+    });
+    return session;
+}
+
+static BOOL HVFallbackAllowed(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoLookup"]) return NO;
+    [gHVFallbackLock lock];
+    BOOL ok = !(gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0);
+    [gHVFallbackLock unlock];
+    return ok;
+}
+
+static NSURLRequest *HVPricingRequest(NSURLRequest *original, id rawId) {
+    NSURLComponents *c = [NSURLComponents new];
+    c.scheme = original.URL.scheme;
+    c.host = original.URL.host;
+    c.port = original.URL.port;
+    c.path = kHVPricingPath;
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:c.URL];
+    r.HTTPMethod = @"POST";
+    NSSet *drop = [NSSet setWithArray:@[@"content-length", @"content-type", @"if-none-match", @"if-modified-since",
+                                        @"range", @"accept-encoding", @"accept"]];
+    [original.allHTTPHeaderFields enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        if (![drop containsObject:k.lowercaseString]) [r setValue:v forHTTPHeaderField:k];
+    }];
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [r setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    id itemId = rawId;
+    if ([rawId isKindOfClass:[NSString class]]) {
+        NSScanner *sc = [NSScanner scannerWithString:rawId];
+        long long n = 0;
+        if ([sc scanLongLong:&n] && sc.isAtEnd) itemId = @(n);
+    }
+    r.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"item_ids": @[itemId], @"services": @[@"all"]} options:0 error:nil];
+    [NSURLProtocol setProperty:@YES forKey:kHVHandledKey inRequest:r];
+    return r;
+}
+
+/// Looks up postage for `items` (at most 40), then calls `done` exactly once
+/// (after all lookups or after 4.5 s, whichever is first).
+static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
+    NSURLSession *session = [HVURLProtocol fallbackSession];
+    NSMutableArray *todo = [NSMutableArray new];
+    [gHVFallbackLock lock];
+    for (NSDictionary *item in items) {
+        if (todo.count >= 40) break;
+        if ([gHVFallbackTried containsObject:item[@"id"]]) continue;
+        [gHVFallbackTried addObject:item[@"id"]];
+        [todo addObject:item];
+    }
+    [gHVFallbackLock unlock];
+    if (!todo.count) { done(); return; }
+
+    dispatch_group_t group = dispatch_group_create();
+    NSLock *onceLock = [NSLock new];
+    __block BOOL finished = NO;
+    void (^finishOnce)(void) = ^{
+        [onceLock lock];
+        BOOL first = !finished;
+        finished = YES;
+        [onceLock unlock];
+        if (first) done();
+    };
+
+    for (NSDictionary *item in todo) {
+        NSString *itemId = item[@"id"];
+        dispatch_group_enter(group);
+        HVDiagIncrement(@"lookupRequests");
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:HVPricingRequest(original, item[@"rawId"])
+                                                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            BOOL ok = NO;
+            if (error) {
+                HVDiagCount(@"lookupErrors", error.localizedDescription ?: @"error");
+            } else {
+                HVDiagCount(@"lookupHTTP", [NSString stringWithFormat:@"%ld", (long)status]);
+                id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+                if (status >= 200 && status < 300) {
+                    HVDiagSetSample(@"lookup response (2xx)", text);
+                    ok = json && [[HVRewriter shared] rememberPricingResponse:json forItem:itemId];
+                    HVDiagIncrement(ok ? @"lookupWithPostage" : @"lookupWithoutPostage");
+                } else {
+                    HVDiagSetSample([NSString stringWithFormat:@"lookup response (%ld)", (long)status], text);
+                }
+            }
+            [gHVFallbackLock lock];
+            gHVFallbackConsecutiveFailures = ok ? 0 : gHVFallbackConsecutiveFailures + 1;
+            if (status == 401 || status == 403 || status == 429) {
+                gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:600];  // back off 10 min
+            } else if (gHVFallbackConsecutiveFailures >= 8) {
+                gHVFallbackBlockedUntil = [NSDate distantFuture];                     // endpoint not working
+            }
+            [gHVFallbackLock unlock];
+            dispatch_group_leave(group);
+        }];
+        [task resume];
+    }
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
 }
 
 - (void)startLoading {
@@ -129,38 +257,66 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
     NSString *current = [[NSRunLoop currentRunLoop] currentMode];
     if (current && ![current isEqualToString:NSDefaultRunLoopMode]) [modes addObject:current];
     self.clientModes = modes;
+    HVDiagIncrement(@"requestsIntercepted");
 
     __block HVURLProtocol *strongSelf = self; // released once the result is delivered
+    NSURLRequest *sent = [req copy];
     self.innerTask = [[HVURLProtocol innerSession] dataTaskWithRequest:req
                                                      completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSData *body = data;
-        NSURLResponse *outResponse = response;
-        if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
-            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-            NSString *type = [http valueForHTTPHeaderField:@"Content-Type"].lowercaseString ?: @"";
-            if (http.statusCode >= 200 && http.statusCode < 300 && [type containsString:@"json"] && data.length) {
-                NSData *rewritten = [[HVRewriter shared] rewriteJSONData:data];
-                if (rewritten) {
-                    body = rewritten;
-                    os_log_debug(HVLog(), "rewrote %{public}@", http.URL.path);
+        void (^finish)(NSData *, NSString *) = ^(NSData *body, NSString *note) {
+            NSURLResponse *outResponse = response;
+            if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                // URLSession already decoded the body; drop encoding / stale length.
+                NSMutableDictionary *headers = [http.allHeaderFields mutableCopy];
+                for (NSString *k in http.allHeaderFields) {
+                    NSString *lk = k.lowercaseString;
+                    if ([lk isEqualToString:@"content-encoding"] || [lk isEqualToString:@"content-length"]) {
+                        [headers removeObjectForKey:k];
+                    }
                 }
+                headers[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)body.length];
+                outResponse = [[NSHTTPURLResponse alloc] initWithURL:http.URL
+                                                          statusCode:http.statusCode
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:headers] ?: response;
+                HVDiagLogHandled([NSString stringWithFormat:@"%ld %@ %@ %luB %@", (long)http.statusCode,
+                                  HVDiagSafePath(http.URL),
+                                  [http valueForHTTPHeaderField:@"Content-Type"] ?: @"-",
+                                  (unsigned long)data.length, note ?: @""]);
+            } else if (error) {
+                HVDiagCount(@"responseErrors", error.localizedDescription ?: @"error");
             }
-            // URLSession already decoded the body; drop encoding / stale length.
-            NSMutableDictionary *headers = [http.allHeaderFields mutableCopy];
-            for (NSString *k in http.allHeaderFields) {
-                NSString *lk = k.lowercaseString;
-                if ([lk isEqualToString:@"content-encoding"] || [lk isEqualToString:@"content-length"]) {
-                    [headers removeObjectForKey:k];
-                }
-            }
-            headers[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)body.length];
-            outResponse = [[NSHTTPURLResponse alloc] initWithURL:http.URL
-                                                      statusCode:http.statusCode
-                                                     HTTPVersion:@"HTTP/1.1"
-                                                    headerFields:headers] ?: response;
+            [strongSelf deliverResponse:outResponse data:body error:error];
+            strongSelf = nil;
+        };
+
+        if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
+        NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+        NSString *type = [http valueForHTTPHeaderField:@"Content-Type"].lowercaseString ?: @"";
+        if (http.statusCode < 200 || http.statusCode >= 300 || ![type containsString:@"json"] || !data.length) {
+            finish(data, @"passthrough");
+            return;
         }
-        [strongSelf deliverResponse:outResponse data:body error:error];
-        strongSelf = nil;
+        HVRewriter *rw = [HVRewriter shared];
+        id root = [rw mutableJSONFromData:data];
+        if (!root) { finish(data, @"unparsable"); return; }
+        HVDiagIncrement(@"jsonResponses");
+
+        void (^rewriteAndFinish)(NSString *) = ^(NSString *prefix) {
+            NSUInteger n = [rw rewriteJSONObject:root];
+            NSData *out = n ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
+            finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu", prefix ?: @"", (unsigned long)n]);
+        };
+
+        NSArray *missing = [rw listingsMissingShippingIn:root];
+        if (missing.count && HVFallbackAllowed()) {
+            HVFetchShipping(missing, sent, ^{
+                rewriteAndFinish([NSString stringWithFormat:@"lookup %lu · ", (unsigned long)missing.count]);
+            });
+        } else {
+            rewriteAndFinish(nil);
+        }
     }];
     [self.innerTask resume];
 }
@@ -210,10 +366,12 @@ void HVInstallSideloadFixes(void);
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
 static NSURLSessionConfiguration *HVConfigWithProtocol(NSURLSessionConfiguration *cfg) {
-    if (!cfg || gHVBuildingInnerConfig || cfg.identifier.length) return cfg;
+    if (!cfg || gHVBuildingInnerConfig) return cfg;
+    if (cfg.identifier.length) { HVDiagIncrement(@"sessionsSkippedBackground"); return cfg; }
     @try {
         NSArray *current = cfg.protocolClasses ?: @[];
         if ([current containsObject:[HVURLProtocol class]]) return cfg;
+        HVDiagIncrement(@"sessionsPatched");
         NSURLSessionConfiguration *copy = [cfg copy];
         copy.protocolClasses = [@[[HVURLProtocol class]] arrayByAddingObjectsFromArray:current];
         return copy;
@@ -254,6 +412,7 @@ __attribute__((constructor)) static void HVInit(void) {
         @try {
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
             HVHookSessionFactories();                           // every other session
+            HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });
             os_log(HVLog(), "Honest Vinted loaded — feed prices include buyer protection + cheapest postage");
         } @catch (NSException *e) {
             os_log_error(HVLog(), "Honest Vinted failed to install: %{public}@", e.reason);

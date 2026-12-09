@@ -22,6 +22,22 @@ NS_ASSUME_NONNULL_BEGIN
 /// Forget every postage price remembered from earlier feed responses.
 - (void)clearShippingCache;
 
+#pragma mark Two-step use (lets the caller fetch missing postage in between)
+
+/// Parses JSON into mutable containers; nil if not JSON.
+- (nullable id)mutableJSONFromData:(NSData *)data;
+
+/// Ids of listing cards in `root` whose postage is unknown (no usable
+/// pricing.shipping and nothing cached). Each entry: @{@"id": NSString, @"rawId": id}.
+- (NSArray<NSDictionary *> *)listingsMissingShippingIn:(id)root;
+
+/// Takes a response of the pricing service (an ItemPricing object, possibly
+/// wrapped) for `itemId` and caches its cheapest postage. Returns YES if found.
+- (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId;
+
+/// Counters for diagnostics (listings seen / with pricing / rewritten ...).
+- (NSDictionary<NSString *, id> *)statsSnapshot;
+
 @end
 
 NS_ASSUME_NONNULL_END
