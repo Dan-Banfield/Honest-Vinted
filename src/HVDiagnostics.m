@@ -94,6 +94,41 @@ void HVDiagSetSample(NSString *key, NSString *value) {
 static NSInteger HVCurrentMode(void);
 static NSString *HVModeName(NSInteger m);
 
+static NSString *const kHVPersistKey = @"HonestVintedDebugLog";
+
+static NSInteger HVLaunchNumber(void) {
+    static NSInteger n;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+        n = [u integerForKey:@"HonestVintedLaunchCount"] + 1;
+        [u setInteger:n forKey:@"HonestVintedLaunchCount"];
+    });
+    return n;
+}
+
+void HVDiagPersistLine(NSString *line) {
+#if HV_BADGE
+    static NSLock *lock;
+    static NSString *last;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    static NSDateFormatter *fmt;
+    static dispatch_once_t fOnce;
+    dispatch_once(&fOnce, ^{ fmt = [NSDateFormatter new]; fmt.dateFormat = @"HH:mm:ss"; });
+    [lock lock];
+    if (![line isEqualToString:last]) {   // collapse repeats of the same call
+        last = line;
+        NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+        NSMutableArray *log = [[u arrayForKey:kHVPersistKey] mutableCopy] ?: [NSMutableArray new];
+        [log addObject:[NSString stringWithFormat:@"L%ld %@ %@", (long)HVLaunchNumber(), [fmt stringFromDate:[NSDate date]], line]];
+        if (log.count > 250) [log removeObjectsInRange:NSMakeRange(0, log.count - 250)];
+        [u setObject:log forKey:kHVPersistKey];
+    }
+    [lock unlock];
+#endif
+}
+
 NSString *HVDiagReport(NSDictionary *rewriterStats) {
     HVDiagSetup();
     NSMutableString *r = [NSMutableString new];
@@ -112,6 +147,9 @@ NSString *HVDiagReport(NSDictionary *rewriterStats) {
         if ([k isEqualToString:@"sampleListing"]) continue;
         [r appendFormat:@"%@: %@\n", k, rewriterStats[k]];
     }
+    NSArray *persisted = [NSUserDefaults.standardUserDefaults arrayForKey:kHVPersistKey];
+    [r appendFormat:@"\n== keychain log (this launch is L%ld; kept across launches)\n%@\n", (long)HVLaunchNumber(),
+                    [persisted componentsJoinedByString:@"\n"] ?: @"-"];
     [r appendFormat:@"\n== hosts seen\n%@\n", [gHosts.array componentsJoinedByString:@"\n"]];
     [r appendFormat:@"\n== handled responses (newest last)\n%@\n", [gHandled componentsJoinedByString:@"\n"]];
     [r appendFormat:@"\n== accepted requests\n%@\n", [gAccepted componentsJoinedByString:@"\n"]];
