@@ -25,7 +25,7 @@ jobs:
         run: make test
 
       - name: Build iOS dylib (arm64)
-        run: make dylib
+        run: make dylib dylib-debug
 
       - name: Inspect
         run: |
@@ -39,6 +39,12 @@ jobs:
         with:
           name: HonestVinted-dylib
           path: build/HonestVinted.dylib
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HonestVinted-debug-dylib
+          path: build/HonestVinted-debug.dylib
           if-no-files-found: error
 
       - name: Publish release (tags only)

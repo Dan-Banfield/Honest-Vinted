@@ -493,6 +493,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 #pragma mark - Hooks
 
 void HVInstallSideloadFixes(void);
+void HVInstallKeychainFix(void);
 
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
@@ -539,6 +540,10 @@ __attribute__((constructor)) static void HVInit(void) {
     @autoreleasepool {
         // Crash fixes first, and independent of the price feature.
         HVInstallSideloadFixes();
+        @try {
+            HVInstallKeychainFix();   // stay signed in after re-signing
+        } @catch (__unused NSException *e) {
+        }
 
         @try {
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession

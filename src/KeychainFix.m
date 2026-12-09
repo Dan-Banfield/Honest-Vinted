@@ -1,0 +1,231 @@
+// KeychainFix.m
+//
+// Sideload fix: "signed out on every launch".
+//
+// Vinted stores its login tokens in the keychain with the access group
+// "4Y2CNF6C99.com.vinted.keychain-group" (Vinted's team ID). A re-signed app has
+// a different team ID, so iOS rejects every SecItem call that names that group
+// (errSecMissingEntitlement, -34018). The tokens are never saved, and the app
+// starts signed out every time.
+//
+// Fix: inside the app's own binaries, SecItemAdd / CopyMatching / Update /
+// Delete are rebound (symbol-pointer rebinding, as fishhook does) to wrappers.
+// The wrappers replace any access group the app isn't entitled to with the
+// first group it is entitled to, or drop it so iOS uses the default group.
+// System libraries are never touched.
+
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/mach.h>
+#import <os/log.h>
+#import <string.h>
+#import "HVDiagnostics.h"
+
+static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
+
+#pragma mark - Entitled groups
+
+typedef struct __SecTask *HVKCSecTaskRef;
+
+/// keychain-access-groups this process is signed with (may be empty).
+static NSArray<NSString *> *HVEntitledGroups(void) {
+    static NSArray<NSString *> *groups;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        groups = @[];
+        void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+        HVKCSecTaskRef (*createFromSelf)(CFAllocatorRef) = sec ? dlsym(sec, "SecTaskCreateFromSelf") : NULL;
+        CFTypeRef (*copyValue)(HVKCSecTaskRef, CFStringRef, CFErrorRef *) =
+            sec ? dlsym(sec, "SecTaskCopyValueForEntitlement") : NULL;
+        if (!createFromSelf || !copyValue) return;
+        HVKCSecTaskRef task = createFromSelf(kCFAllocatorDefault);
+        if (!task) return;
+        CFTypeRef value = copyValue(task, CFSTR("keychain-access-groups"), NULL);
+        CFRelease(task);
+        if (!value) return;
+        id obj = CFBridgingRelease(value);
+        if ([obj isKindOfClass:[NSArray class]]) {
+            NSMutableArray *ok = [NSMutableArray new];
+            for (id g in (NSArray *)obj) {
+                // A wildcard entry ("TEAM.*") can't be used as a concrete group.
+                if ([g isKindOfClass:[NSString class]] && ![g containsString:@"*"]) [ok addObject:g];
+            }
+            groups = ok;
+        }
+    });
+    return groups;
+}
+
+/// Returns `dict` with a usable access group (or nil when it's fine as it is).
+static CFDictionaryRef HVCopyFixedQuery(CFDictionaryRef dict) {
+    if (!dict) return NULL;
+    CFTypeRef group = CFDictionaryGetValue(dict, kSecAttrAccessGroup);
+    if (!group || CFGetTypeID(group) != CFStringGetTypeID()) return NULL;
+    NSString *g = (__bridge NSString *)group;
+    if ([g isEqualToString:(__bridge NSString *)kSecAttrAccessGroupToken]) return NULL;
+    NSArray<NSString *> *entitled = HVEntitledGroups();
+    if ([entitled containsObject:g]) return NULL;
+    CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, dict);
+    if (entitled.count) {
+        CFDictionarySetValue(copy, kSecAttrAccessGroup, (__bridge CFStringRef)entitled.firstObject);
+    } else {
+        CFDictionaryRemoveValue(copy, kSecAttrAccessGroup); // iOS picks the app's default group
+    }
+    HVDiagIncrement(@"keychainGroupRewritten");
+    return copy;
+}
+
+static void HVNoteStatus(NSString *op, OSStatus status) {
+    if (status == errSecSuccess || status == errSecItemNotFound) return;
+    HVDiagCount(@"keychainErrors", [NSString stringWithFormat:@"%@ %d", op, (int)status]);
+}
+
+#pragma mark - Wrappers
+
+static OSStatus hv_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    CFDictionaryRef fixed = HVCopyFixedQuery(attributes);
+    OSStatus s = orig_SecItemAdd(fixed ?: attributes, result);
+    if (fixed) CFRelease(fixed);
+    HVNoteStatus(@"add", s);
+    return s;
+}
+
+static OSStatus hv_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    CFDictionaryRef fixed = HVCopyFixedQuery(query);
+    OSStatus s = orig_SecItemCopyMatching(fixed ?: query, result);
+    if (fixed) CFRelease(fixed);
+    HVNoteStatus(@"copy", s);
+    return s;
+}
+
+static OSStatus hv_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
+    CFDictionaryRef fixedQuery = HVCopyFixedQuery(query);
+    CFDictionaryRef fixedAttrs = HVCopyFixedQuery(attributesToUpdate);
+    OSStatus s = orig_SecItemUpdate(fixedQuery ?: query, fixedAttrs ?: attributesToUpdate);
+    if (fixedQuery) CFRelease(fixedQuery);
+    if (fixedAttrs) CFRelease(fixedAttrs);
+    HVNoteStatus(@"update", s);
+    return s;
+}
+
+static OSStatus hv_SecItemDelete(CFDictionaryRef query) {
+    CFDictionaryRef fixed = HVCopyFixedQuery(query);
+    OSStatus s = orig_SecItemDelete(fixed ?: query);
+    if (fixed) CFRelease(fixed);
+    HVNoteStatus(@"delete", s);
+    return s;
+}
+
+#pragma mark - Symbol pointer rebinding
+
+typedef struct {
+    const char *name;   // without the leading underscore
+    void *replacement;
+} HVRebinding;
+
+static HVRebinding gRebindings[4];
+static const char *gBundlePath;   // only images inside the app bundle are patched
+static size_t gBundlePathLen;
+
+static void HVRebindSection(const struct section_64 *sect, intptr_t slide, const struct nlist_64 *symtab,
+                            const char *strtab, const uint32_t *indirect) {
+    uint32_t *indices = (uint32_t *)indirect + sect->reserved1;
+    void **slots = (void **)(slide + sect->addr);
+    size_t count = sect->size / sizeof(void *);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t symIndex = indices[i];
+        if (symIndex == INDIRECT_SYMBOL_ABS || symIndex == INDIRECT_SYMBOL_LOCAL ||
+            symIndex == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+        const char *name = strtab + symtab[symIndex].n_un.n_strx;
+        if (name[0] != '_') continue;
+        for (size_t r = 0; r < sizeof(gRebindings) / sizeof(gRebindings[0]); r++) {
+            if (strcmp(name + 1, gRebindings[r].name) != 0) continue;
+            if (slots[i] == gRebindings[r].replacement) break;
+            vm_address_t page = (vm_address_t)&slots[i] & ~(vm_address_t)(vm_page_size - 1);
+            kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, false,
+                                          VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            if (kr != KERN_SUCCESS) break;
+            slots[i] = gRebindings[r].replacement;
+            HVDiagIncrement(@"keychainSlotsPatched");
+            break;
+        }
+    }
+}
+
+static void HVRebindImage(const struct mach_header *header, intptr_t slide) {
+    Dl_info info;
+    if (!dladdr(header, &info) || !info.dli_fname) return;
+    if (!gBundlePath || strncmp(info.dli_fname, gBundlePath, gBundlePathLen) != 0) return;
+    if (header->magic != MH_MAGIC_64) return;
+
+    const struct segment_command_64 *linkedit = NULL;
+    const struct symtab_command *symtabCmd = NULL;
+    const struct dysymtab_command *dysymtabCmd = NULL;
+    const uint8_t *cursor = (const uint8_t *)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cursor;
+        if (lc->cmd == LC_SEGMENT_64 && strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT) == 0) {
+            linkedit = (const struct segment_command_64 *)lc;
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtabCmd = (const struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtabCmd = (const struct dysymtab_command *)lc;
+        }
+        cursor += lc->cmdsize;
+    }
+    if (!linkedit || !symtabCmd || !dysymtabCmd || !dysymtabCmd->nindirectsyms) return;
+
+    uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *symtab = (const struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
+    const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
+    const uint32_t *indirect = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+
+    cursor = (const uint8_t *)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cursor;
+        cursor += lc->cmdsize;
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+        if (strcmp(seg->segname, SEG_DATA) != 0 && strcmp(seg->segname, "__DATA_CONST") != 0 &&
+            strcmp(seg->segname, "__AUTH_CONST") != 0) continue;
+        const struct section_64 *sect = (const struct section_64 *)(seg + 1);
+        for (uint32_t j = 0; j < seg->nsects; j++) {
+            uint32_t type = sect[j].flags & SECTION_TYPE;
+            if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                HVRebindSection(&sect[j], slide, symtab, strtab, indirect);
+            }
+        }
+    }
+}
+
+void HVInstallKeychainFix(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoKeychainFix"]) return;
+    orig_SecItemAdd = dlsym(RTLD_DEFAULT, "SecItemAdd");
+    orig_SecItemCopyMatching = dlsym(RTLD_DEFAULT, "SecItemCopyMatching");
+    orig_SecItemUpdate = dlsym(RTLD_DEFAULT, "SecItemUpdate");
+    orig_SecItemDelete = dlsym(RTLD_DEFAULT, "SecItemDelete");
+    if (!orig_SecItemAdd || !orig_SecItemCopyMatching || !orig_SecItemUpdate || !orig_SecItemDelete) return;
+
+    NSString *bundle = [NSBundle.mainBundle.bundlePath stringByAppendingString:@"/"];
+    if (!bundle.length) return;
+    gBundlePath = strdup(bundle.fileSystemRepresentation);
+    gBundlePathLen = strlen(gBundlePath);
+
+    gRebindings[0] = (HVRebinding){"SecItemAdd", (void *)hv_SecItemAdd};
+    gRebindings[1] = (HVRebinding){"SecItemCopyMatching", (void *)hv_SecItemCopyMatching};
+    gRebindings[2] = (HVRebinding){"SecItemUpdate", (void *)hv_SecItemUpdate};
+    gRebindings[3] = (HVRebinding){"SecItemDelete", (void *)hv_SecItemDelete};
+
+    HVEntitledGroups(); // resolve once, before the app's first keychain call
+    // Called for every image already loaded, then for each new one.
+    _dyld_register_func_for_add_image(HVRebindImage);
+    os_log(OS_LOG_DEFAULT, "Honest Vinted: keychain group fix installed (%lu entitled groups)",
+           (unsigned long)HVEntitledGroups().count);
+}

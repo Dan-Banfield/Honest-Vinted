@@ -329,6 +329,9 @@ static void HVShowBadge(void) {
 void HVDiagInstallOverlay(NSDictionary *_Nullable (^statsProvider)(void)) {
     HVDiagSetup();
     gStatsProvider = [statsProvider copy];
+#if !HV_BADGE
+    return;   // release build: no on-screen badge (build with `make dylib-debug` for it)
+#endif
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"HonestVintedHideBadge"]) return;
     static BOOL shown = NO;
     [NSNotificationCenter.defaultCenter
