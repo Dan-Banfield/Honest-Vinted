@@ -7,9 +7,22 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// How much of a listing is changed.
+typedef NS_ENUM(NSInteger, HVRewriteMode) {
+    /// Only amounts: price, total_item_price and pricing.order/offer/total/original_asking price.
+    HVRewriteModeMinimal = 0,
+    /// Only the top-level price and total_item_price amounts.
+    HVRewriteModePriceOnly = 1,
+    /// Minimal, plus zeroed fees (service fee, buyer protection, postage) and nulled discounts.
+    HVRewriteModeFull = 2,
+};
+
 @interface HVRewriter : NSObject
 
 + (instancetype)shared;
+
+/// Default HVRewriteModeMinimal.
+@property (atomic, assign) HVRewriteMode mode;
 
 /// Parses `data` as JSON, rewrites listing prices and returns the re-serialised
 /// JSON. Returns nil when the payload is not JSON or nothing was changed.

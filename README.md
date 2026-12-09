@@ -33,8 +33,11 @@ This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
 * The feed card (`ItemBoxPriceDisplayConfiguration`) draws its price labels from the item's `price`, `discount`, `total_item_price` and `service_fee` fields.
 * The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` or `pricing`, plus `item_box` or `content_source`; snake_case or camelCase keys), it:
   * works out `item + buyer protection + min(postage options)`
-  * writes that total into `price`, `total_item_price` and `pricing.order_price`/`total_price`/`original_asking_price`
-  * zeroes `service_fee`, the buyer-protection fee and the postage fees, and removes `discount`, so the app can't add them on top a second time
+  * writes that total into the card's prices. It only changes amounts and never adds or removes JSON keys. How much it changes depends on the mode, which you can switch from the diagnostics alert (tap the badge):
+    * **A · minimal** (default): `price`, `total_item_price` and `pricing.order_price`/`offer_price`/`total_price`/`original_asking_price`
+    * **B · price only**: just `price` and `total_item_price`
+    * **C · full**: A, plus zeroed `service_fee`, buyer-protection and postage fees, and nulled discounts
+    * **off**: no rewriting
 
 It uses only the Objective-C runtime (no Substrate or ElleKit), so it works with any injector.
 
