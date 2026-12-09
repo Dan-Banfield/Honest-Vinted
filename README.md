@@ -25,12 +25,13 @@ A card is only rewritten when the postage price is actually known. If a figure c
 
 This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
 
-* The homepage feed (`SvcHomepageApi*`) and catalogue search (`SvcCatalogueApi*`) responses include a `pricing` object for every item:
+* The homepage feed (`SvcHomepageApi*`) and catalogue search (`SvcCatalogueApi*`) models have an optional `pricing` object per item:
   * `order_price`, `offer_price`
   * `buyer_protection.final_price`
   * `shipping.final_price`, plus `shipping.options{…}.final_price` for each delivery option (home, pick-up point, …)
+* In practice the feed often leaves `pricing` out. For those items the dylib asks the pricing service itself, using the same call the app makes when you open an item: `GET /pricing/public/api/v1/items/{id}/services` on `api.edge.vinted.com`. That's at most 6 at a time, and the feed waits up to 5 s for the answers. If that call fails it falls back to `POST /pricing/public/api/v1/order/services` with the item's `order_value`. When you open an item yourself, the app's own pricing call is cached too. Lookups pause for 10 minutes after a 401/403/429, and stop for the session after 12 failures in a row. Set the `HonestVintedNoLookup` user default to turn lookups off.
 * The feed card (`ItemBoxPriceDisplayConfiguration`) draws its price labels from the item's `price`, `discount`, `total_item_price` and `service_fee` fields.
-* The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` plus `item_box` or `content_source`), it:
+* The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` or `pricing`, plus `item_box` or `content_source`; snake_case or camelCase keys), it:
   * works out `item + buyer protection + min(postage options)`
   * writes that total into `price`, `total_item_price` and `pricing.order_price`/`total_price`/`original_asking_price`
   * zeroes `service_fee`, the buyer-protection fee and the postage fees, and removes `discount`, so the app can't add them on top a second time

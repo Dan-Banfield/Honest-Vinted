@@ -28,12 +28,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable id)mutableJSONFromData:(NSData *)data;
 
 /// Ids of listing cards in `root` whose postage is unknown (no usable
-/// pricing.shipping and nothing cached). Each entry: @{@"id": NSString, @"rawId": id}.
+/// pricing.shipping and nothing cached). Each entry: @{@"id": NSString, @"rawId": id,
+/// @"orderValue": @{@"amount", @"currency_code"} (when known)}.
 - (NSArray<NSDictionary *> *)listingsMissingShippingIn:(id)root;
 
 /// Takes a response of the pricing service (an ItemPricing object, possibly
 /// wrapped) for `itemId` and caches its cheapest postage. Returns YES if found.
 - (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId;
+
+/// Compact structure of a JSON value (keys, first array element, short values).
++ (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;
 
 /// Counters for diagnostics (listings seen / with pricing / rewritten ...).
 - (NSDictionary<NSString *, id> *)statsSnapshot;

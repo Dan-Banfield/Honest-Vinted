@@ -44,6 +44,44 @@ static NSDictionary *HVPosixLocale(void) {
 
 static BOOL HVIsDict(id v) { return [v isKindOfClass:[NSDictionary class]]; }
 
+/// "total_item_price" -> "totalItemPrice". Some services (homepage) may send
+/// camelCase keys, so every snake_case key is also looked up in camelCase.
+static NSString *HVCamel(NSString *snake) {
+    static NSMutableDictionary<NSString *, NSString *> *cache;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary new]; lock = [NSLock new]; });
+    [lock lock];
+    NSString *hit = cache[snake];
+    [lock unlock];
+    if (hit) return hit;
+    NSArray<NSString *> *parts = [snake componentsSeparatedByString:@"_"];
+    NSMutableString *out = [parts.firstObject mutableCopy] ?: [NSMutableString new];
+    for (NSUInteger i = 1; i < parts.count; i++) {
+        NSString *w = parts[i];
+        if (w.length) [out appendFormat:@"%@%@", [w substringToIndex:1].uppercaseString, [w substringFromIndex:1]];
+    }
+    [lock lock];
+    cache[snake] = out;
+    [lock unlock];
+    return out;
+}
+
+/// d[snake] ?: d[camel], nil when `d` is not a dictionary.
+static id HVGet(id d, NSString *snake) {
+    if (!HVIsDict(d)) return nil;
+    id v = ((NSDictionary *)d)[snake];
+    if (v) return v;
+    NSString *camel = HVCamel(snake);
+    return camel == snake || [camel isEqualToString:snake] ? nil : ((NSDictionary *)d)[camel];
+}
+
+/// Removes both spellings of a key.
+static void HVRemove(NSMutableDictionary *d, NSString *snake) {
+    [d removeObjectForKey:snake];
+    [d removeObjectForKey:HVCamel(snake)];
+}
+
 static NSDecimalNumber *HVDecimal(id v) {
     NSDecimalNumber *d = nil;
     if ([v isKindOfClass:[NSString class]]) {
@@ -67,7 +105,7 @@ static NSString *HVString(id v) {
 /// (a nil currency on either side is treated as a match).
 static NSDecimalNumber *HVMoney(id money, NSString *currency) {
     if (!HVIsDict(money)) return nil;
-    NSString *code = HVString(money[@"currency_code"]);
+    NSString *code = HVString(HVGet(money, @"currency_code"));
     if (currency.length && code.length && ![code isEqualToString:currency]) return nil;
     return HVDecimal(money[@"amount"]);
 }
@@ -105,11 +143,11 @@ static void HVSetAmount(id money, NSString *amount) {
 static void HVZeroFee(id fee) {
     if (![fee isKindOfClass:[NSMutableDictionary class]]) return;
     NSMutableDictionary *f = fee;
-    HVSetAmount(f[@"final_price"], @"0.00");
-    HVSetAmount(f[@"original_price"], @"0.00");
+    HVSetAmount(HVGet(f, @"final_price"), @"0.00");
+    HVSetAmount(HVGet(f, @"original_price"), @"0.00");
     [f removeObjectForKey:@"discount"];
-    [f removeObjectForKey:@"discount_percentage"];
-    [f removeObjectForKey:@"lowest_price_30_days"];
+    HVRemove(f, @"discount_percentage");
+    HVRemove(f, @"lowest_price_30_days");
     id options = f[@"options"];
     if (HVIsDict(options)) {
         for (id opt in [(NSDictionary *)options allValues]) HVZeroFee(opt);
@@ -121,22 +159,44 @@ static void HVZeroFee(id fee) {
 /// Cheapest postage in a ShippingFeeV3 object: min(final_price, options[*].final_price).
 static NSDecimalNumber *HVCheapestShipping(id shipping, NSString *currency) {
     if (!HVIsDict(shipping)) return nil;
-    NSDecimalNumber *best = HVMoney(shipping[@"final_price"], currency);
+    NSDecimalNumber *best = HVMoney(HVGet(shipping, @"final_price"), currency);
     id options = shipping[@"options"];
     NSArray *values = nil;
     if (HVIsDict(options)) values = [(NSDictionary *)options allValues];
     else if ([options isKindOfClass:[NSArray class]]) values = options;
     for (id opt in values) {
-        if (HVIsDict(opt)) best = HVMin(best, HVMoney(opt[@"final_price"], currency));
+        if (HVIsDict(opt)) best = HVMin(best, HVMoney(HVGet(opt, @"final_price"), currency));
     }
     return best;
 }
 
+static BOOL HVHasAmount(id money) {
+    return HVIsDict(money) && ((NSDictionary *)money)[@"amount"] != nil;
+}
+
 static BOOL HVLooksLikeListing(NSDictionary *d) {
-    id price = d[@"price"];
-    if (!HVIsDict(price) || ((NSDictionary *)price)[@"amount"] == nil) return NO;
+    // Some feeds (homepage) may send only the `pricing` object and no `price`.
+    id pricing = d[@"pricing"];
+    BOOL hasMoney = HVHasAmount(d[@"price"]) ||
+                    (HVIsDict(pricing) && (HVHasAmount(HVGet(((NSDictionary *)pricing), @"order_price")) ||
+                                           HVHasAmount(HVGet(((NSDictionary *)pricing), @"total_price"))));
+    if (!hasMoney) return NO;
+    if (d[@"description"] != nil) return NO;   // item details page, never a card
     // Listing cards always carry one of these; item details / checkout do not.
-    return d[@"item_box"] != nil || d[@"content_source"] != nil;
+    return HVGet(d, @"item_box") != nil || HVGet(d, @"content_source") != nil;
+}
+
+/// Currency of a listing: price, else pricing.order_price / total_price.
+static NSString *HVListingCurrency(NSDictionary *d) {
+    NSString *c = HVString(HVGet(d[@"price"], @"currency_code"));
+    id pricing = d[@"pricing"];
+    if (!c.length && HVIsDict(pricing)) {
+        for (NSString *k in @[@"order_price", @"total_price"]) {
+            NSString *code = HVString(HVGet(HVGet(pricing, k), @"currency_code"));
+            if (code.length) { c = code; break; }
+        }
+    }
+    return c;
 }
 
 #pragma mark - HVRewriter
@@ -145,7 +205,7 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     NSMutableDictionary<NSString *, NSArray *> *_shippingCache; // id -> @[amount, currency]
     NSLock *_lock;
     NSMutableDictionary<NSString *, NSNumber *> *_stats;
-    NSString *_sampleListing;
+    NSMutableDictionary<NSString *, NSString *> *_samples; // key signature -> JSON
 }
 
 - (void)bump:(NSString *)key {
@@ -158,22 +218,60 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     [_lock lock];
     NSMutableDictionary *out = [_stats mutableCopy];
     out[@"shippingCacheSize"] = @(_shippingCache.count);
-    if (_sampleListing) out[@"sampleListing"] = _sampleListing;
+    if (_samples.count) out[@"sampleListing"] = [[_samples allValues] componentsJoinedByString:@"\n\n"];
     [_lock unlock];
     return out;
 }
 
 - (void)captureSample:(NSDictionary *)listing {
+    NSString *sig = [[[listing allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","];
     [_lock lock];
-    BOOL have = _sampleListing != nil;
+    BOOL skip = _samples[sig] != nil || _samples.count >= 4;
     [_lock unlock];
-    if (have) return;
-    NSData *d = [NSJSONSerialization dataWithJSONObject:listing options:NSJSONWritingSortedKeys error:nil];
-    NSString *s = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
-    if (s.length > 6000) s = [[s substringToIndex:6000] stringByAppendingString:@"…"];
+    if (skip) return;
+    NSString *s = [HVRewriter skeletonOfJSON:listing maxLength:3000];
     [_lock lock];
-    if (!_sampleListing) _sampleListing = s;
+    if (!_samples[sig] && _samples.count < 4) _samples[sig] = s;
     [_lock unlock];
+}
+
+static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteger max) {
+    if (out.length > max) return;
+    if (depth > 10) { [out appendString:@"…"]; return; }
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        [out appendString:@"{"];
+        BOOL first = YES;
+        for (NSString *k in [[(NSDictionary *)node allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+            if (out.length > max) break;
+            [out appendFormat:@"%@\"%@\":", first ? @"" : @",", k];
+            first = NO;
+            HVSkeleton(((NSDictionary *)node)[k], depth + 1, out, max);
+        }
+        [out appendString:@"}"];
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        NSArray *a = node;
+        [out appendFormat:@"[%lu×", (unsigned long)a.count];
+        if (a.count) HVSkeleton(a[0], depth + 1, out, max);
+        [out appendString:@"]"];
+    } else if ([node isKindOfClass:[NSString class]]) {
+        NSString *v = node;
+        if (v.length > 40) v = [[v substringToIndex:40] stringByAppendingString:@"…"];
+        [out appendFormat:@"\"%@\"", v];
+    } else if (node == [NSNull null]) {
+        [out appendString:@"null"];
+    } else {
+        [out appendFormat:@"%@", node];
+    }
+}
+
++ (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength {
+    NSMutableString *out = [NSMutableString new];
+    HVSkeleton(json, 0, out, maxLength);
+    if (out.length > maxLength) {
+        [out deleteCharactersInRange:NSMakeRange(maxLength, out.length - maxLength)];
+        [out appendString:@"…"];
+    }
+    return out;
 }
 
 + (instancetype)shared {
@@ -188,6 +286,7 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
         _shippingCache = [NSMutableDictionary new];
         _lock = [NSLock new];
         _stats = [NSMutableDictionary new];
+        _samples = [NSMutableDictionary new];
     }
     return self;
 }
@@ -242,14 +341,21 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
         NSDictionary *d = node;
         if (HVLooksLikeListing(d) && d[kHVMarkerKey] == nil) {
             NSString *itemId = HVString(d[@"id"]);
-            NSString *currency = HVString(((NSDictionary *)d[@"price"])[@"currency_code"]);
+            NSString *currency = HVListingCurrency(d);
             id pricing = d[@"pricing"];
-            BOOL usable = HVIsDict(pricing) && ![((NSDictionary *)pricing)[@"missing_data"] boolValue];
+            BOOL usable = HVIsDict(pricing) && ![HVGet(((NSDictionary *)pricing), @"missing_data") boolValue];
             BOOL hasShipping = usable && HVCheapestShipping(((NSDictionary *)pricing)[@"shipping"], currency) != nil;
             if (itemId.length && !hasShipping && ![self cachedShippingForItem:itemId currency:currency] &&
                 ![seen containsObject:itemId]) {
                 [seen addObject:itemId];
-                [out addObject:@{@"id": itemId, @"rawId": d[@"id"]}];
+                NSMutableDictionary *entry = [@{@"id": itemId, @"rawId": d[@"id"]} mutableCopy];
+                id orderValue = HVIsDict(pricing) ? HVGet(((NSDictionary *)pricing), @"order_price") : nil;
+                if (!HVHasAmount(orderValue)) orderValue = d[@"price"];
+                if (HVHasAmount(orderValue)) {
+                    entry[@"orderValue"] = @{@"amount": HVString(((NSDictionary *)orderValue)[@"amount"]) ?: @"0",
+                                             @"currency_code": currency ?: @""};
+                }
+                [out addObject:entry];
             }
         }
         for (id v in [d allValues]) [self collectMissing:v depth:depth + 1 into:out seen:seen];
@@ -269,8 +375,8 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     if (depth > 8) return nil;
     if ([node isKindOfClass:[NSDictionary class]]) {
         NSDictionary *d = node;
-        if (HVIsDict(d[@"shipping"]) && (d[@"order_price"] || d[@"buyer_protection"] || d[@"total_price"] ||
-                                         ((NSDictionary *)d[@"shipping"])[@"final_price"])) {
+        if (HVIsDict(d[@"shipping"]) && (HVGet(d, @"order_price") || HVGet(d, @"buyer_protection") || HVGet(d, @"total_price") ||
+                                         HVGet(d[@"shipping"], @"final_price"))) {
             return d;
         }
         for (id v in [d allValues]) {
@@ -288,9 +394,9 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
 
 - (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId {
     NSDictionary *pricing = HVFindPricing(json, 0);
-    if (!pricing || [pricing[@"missing_data"] boolValue]) return NO;
+    if (!pricing || [HVGet(pricing, @"missing_data") boolValue]) return NO;
     NSDictionary *shipping = pricing[@"shipping"];
-    NSString *currency = HVString(((NSDictionary *)shipping[@"final_price"])[@"currency_code"]);
+    NSString *currency = HVString(HVGet(HVGet(shipping, @"final_price"), @"currency_code"));
     NSDecimalNumber *cheapest = HVCheapestShipping(shipping, currency);
     if (!cheapest) return NO;
     [self rememberShipping:cheapest currency:currency forItem:itemId];
@@ -328,32 +434,32 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     [self bump:@"listingsSeen"];
     [self captureSample:d];
 
-    NSDictionary *price = d[@"price"];
-    NSString *currency = HVString(price[@"currency_code"]);
+    NSDictionary *price = HVIsDict(d[@"price"]) ? d[@"price"] : nil;
+    NSString *currency = HVListingCurrency(d);
     NSString *itemId = HVString(d[@"id"]);
 
     id pricingObj = d[@"pricing"];
     NSDictionary *pricing = HVIsDict(pricingObj) ? pricingObj : nil;
-    BOOL pricingUsable = pricing && ![pricing[@"missing_data"] boolValue];
+    BOOL pricingUsable = pricing && ![HVGet(pricing, @"missing_data") boolValue];
     if (pricing) [self bump:@"listingsWithPricing"];
 
     // 1. Item price + buyer protection.
     NSDecimalNumber *itemAndProtection = nil;
     if (pricingUsable) {
-        NSDecimalNumber *item = HVMoney(pricing[@"order_price"], currency);
-        item = HVMin(item, HVMoney(pricing[@"offer_price"], currency));
-        id bpObj = pricing[@"buyer_protection"];
-        NSDecimalNumber *bp = HVIsDict(bpObj) ? HVMoney(((NSDictionary *)bpObj)[@"final_price"], currency) : nil;
+        NSDecimalNumber *item = HVMoney(HVGet(pricing, @"order_price"), currency);
+        item = HVMin(item, HVMoney(HVGet(pricing, @"offer_price"), currency));
+        id bpObj = HVGet(pricing, @"buyer_protection");
+        NSDecimalNumber *bp = HVIsDict(bpObj) ? HVMoney(HVGet(((NSDictionary *)bpObj), @"final_price"), currency) : nil;
         if (item && bp) itemAndProtection = [item decimalNumberByAdding:bp];
     }
     if (!itemAndProtection) {
         // total_item_price is the server's "incl. Buyer Protection" figure
         // (already discount-aware), which is what the card normally shows.
-        itemAndProtection = HVMoney(d[@"total_item_price"], currency);
+        itemAndProtection = HVMoney(HVGet(d, @"total_item_price"), currency);
     }
     if (!itemAndProtection) {
         NSDecimalNumber *p = HVMoney(price, currency);
-        NSDecimalNumber *fee = HVMoney(d[@"service_fee"], currency);
+        NSDecimalNumber *fee = HVMoney(HVGet(d, @"service_fee"), currency);
         if (p && fee) itemAndProtection = [p decimalNumberByAdding:fee];
     }
     if (!itemAndProtection) return NO;
@@ -381,17 +487,17 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     // 3. Write the total into every price the card can display; zero the
     //    separate fees so nothing is counted twice.
     HVSetAmount(d[@"price"], amount);
-    HVSetAmount(d[@"total_item_price"], amount);
-    HVSetAmount(d[@"service_fee"], @"0.00");
+    HVSetAmount(HVGet(d, @"total_item_price"), amount);
+    HVSetAmount(HVGet(d, @"service_fee"), @"0.00");
     [d removeObjectForKey:@"discount"];
 
     if ([pricingObj isKindOfClass:[NSMutableDictionary class]]) {
         NSMutableDictionary *p = pricingObj;
-        HVSetAmount(p[@"order_price"], amount);
-        HVSetAmount(p[@"original_asking_price"], amount);
-        HVSetAmount(p[@"total_price"], amount);
-        [p removeObjectForKey:@"offer_price"];
-        HVZeroFee(p[@"buyer_protection"]);
+        HVSetAmount(HVGet(p, @"order_price"), amount);
+        HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+        HVSetAmount(HVGet(p, @"total_price"), amount);
+        HVRemove(p, @"offer_price");
+        HVZeroFee(HVGet(p, @"buyer_protection"));
         HVZeroFee(p[@"shipping"]);
     }
 

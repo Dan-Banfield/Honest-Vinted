@@ -213,6 +213,66 @@ static void TestLookupFallback(void) {
     CHECK([[rw statsSnapshot][@"listingsRewritten"] unsignedIntegerValue] > 0, "stats counted");
 }
 
+static void TestCamelCaseHomepage(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // Same card as above, but with camelCase keys (in case the homepage service sends them).
+    NSString *money = @"{\"amount\":\"%@\",\"currencyCode\":\"GBP\"}";
+    NSString *m500 = [NSString stringWithFormat:money, @"5.00"], *m095 = [NSString stringWithFormat:money, @"0.95"];
+    NSString *m595 = [NSString stringWithFormat:money, @"5.95"], *m175 = [NSString stringWithFormat:money, @"1.75"];
+    NSString *m299 = [NSString stringWithFormat:money, @"2.99"];
+    NSString *json = [NSString stringWithFormat:
+        @"{\"blocks\":[{\"type\":\"item\",\"entity\":{\"id\":\"801\",\"title\":\"Hollister\",\"price\":%@,"
+         "\"serviceFee\":%@,\"totalItemPrice\":%@,\"contentSource\":\"homepage\",\"itemBox\":{\"firstLine\":\"Hollister\"},"
+         "\"pricing\":{\"buyerProtection\":{\"finalPrice\":%@,\"originalPrice\":%@},"
+         "\"shipping\":{\"finalPrice\":%@,\"originalPrice\":%@,\"options\":{\"pickup\":{\"finalPrice\":%@,\"originalPrice\":%@}},"
+         "\"discountPercentage\":\"10\"}}}}]}",
+        m500, m095, m595, m095, m095, m299, m299, m175, m175];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw listingsMissingShippingIn:root].count == 0, "camelCase postage is found");
+    CHECK([rw rewriteJSONObject:root] == 1, "camelCase card rewritten");
+    NSDictionary *e = root[@"blocks"][0][@"entity"];
+    CHECK([Amount(e[@"price"]) isEqualToString:@"7.7"], "camelCase total = %s", Amount(e[@"price"]).UTF8String);
+    CHECK([Amount(e[@"totalItemPrice"]) isEqualToString:@"7.7"], "camelCase totalItemPrice");
+    CHECK([Amount(e[@"serviceFee"]) isEqualToString:@"0.00"], "camelCase serviceFee zeroed");
+    CHECK([Amount(e[@"pricing"][@"shipping"][@"finalPrice"]) isEqualToString:@"0.00"], "camelCase shipping zeroed");
+    CHECK([Amount(e[@"pricing"][@"shipping"][@"options"][@"pickup"][@"finalPrice"]) isEqualToString:@"0.00"],
+          "camelCase option zeroed");
+    CHECK(e[@"pricing"][@"shipping"][@"discountPercentage"] == nil, "camelCase discountPercentage removed");
+    CHECK(e[@"total_item_price"] == nil && e[@"service_fee"] == nil, "no snake_case keys added");
+}
+
+static void TestPricingOnlyListingAndOrderValue(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // A card with only `pricing` (no top-level price) and no postage.
+    NSString *json = [NSString stringWithFormat:
+        @"{\"items\":[{\"id\":901,\"item_box\":{\"first_line\":\"x\"},"
+         "\"pricing\":{\"order_price\":%@,\"buyer_protection\":%@,\"total_price\":%@}},"
+         "{\"id\":902,\"price\":%@,\"description\":\"long text\",\"item_box\":{},\"total_item_price\":%@}]}",
+        Money(@"4.00"), Fee(@"0.90"), Money(@"4.90"), Money(@"6.00"), Money(@"6.95")];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    NSArray *missing = [rw listingsMissingShippingIn:root];
+    CHECK(missing.count == 1, "pricing-only card detected, details-like dict ignored (%lu)", (unsigned long)missing.count);
+    NSDictionary *ov = missing.firstObject[@"orderValue"];
+    CHECK([ov[@"amount"] isEqualToString:@"4.00"] && [ov[@"currency_code"] isEqualToString:@"GBP"],
+          "order value passed to the lookup");
+    NSString *pricing = [NSString stringWithFormat:@"{\"shipping\":{\"final_price\":%@,\"options\":{}},\"order_price\":%@}",
+                         Money(@"2.10"), Money(@"4.00")];
+    CHECK([rw rememberPricingResponse:Parse(pricing) forItem:@"901"], "lookup for 901 cached");
+    CHECK([rw rewriteJSONObject:root] == 1, "only the card is rewritten");
+    NSDictionary *p = root[@"items"][0][@"pricing"];
+    CHECK([Amount(p[@"order_price"]) isEqualToString:@"7"], "4.00 + 0.90 + 2.10 = %s", Amount(p[@"order_price"]).UTF8String);
+    CHECK([Amount(root[@"items"][1][@"price"]) isEqualToString:@"6.00"], "dict with description untouched");
+}
+
+static void TestSkeleton(void) {
+    NSString *s = [HVRewriter skeletonOfJSON:Parse(@"{\"b\":[1,2,3],\"a\":{\"x\":\"y\"},\"n\":null}") maxLength:200];
+    CHECK([s isEqualToString:@"{\"a\":{\"x\":\"y\"},\"b\":[3×1],\"n\":null}"], "skeleton = %s", s.UTF8String);
+    NSString *cut = [HVRewriter skeletonOfJSON:Parse(@"{\"aaaaaaaaaa\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}") maxLength:20];
+    CHECK(cut.length <= 21, "skeleton is capped (%lu)", (unsigned long)cut.length);
+}
+
 int main(void) {
     @autoreleasepool {
         TestCatalogue();
@@ -223,6 +283,9 @@ int main(void) {
         TestMissingDataAndCurrency();
         TestIdempotentAndNonJSON();
         TestLookupFallback();
+        TestCamelCaseHomepage();
+        TestPricingOnlyListingAndOrderValue();
+        TestSkeleton();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

@@ -87,7 +87,7 @@ void HVDiagSetSample(NSString *key, NSString *value) {
     if (!value) return;
     if (value.length > 6000) value = [[value substringToIndex:6000] stringByAppendingString:@"…"];
     [gLock lock];
-    if (!gSamples[key]) gSamples[key] = value;
+    if (!gSamples[key] && gSamples.count < 24) gSamples[key] = value;
     [gLock unlock];
 }
 
@@ -120,28 +120,33 @@ NSString *HVDiagReport(NSDictionary *rewriterStats) {
     return r;
 }
 
+static NSString *HVBucketText(NSDictionary *b) {
+    NSMutableString *t = [NSMutableString new];
+    for (NSString *k in [b.allKeys sortedArrayUsingSelector:@selector(compare:)]) [t appendFormat:@"%@×%@ ", k, b[k]];
+    return t.length ? t : @"none";
+}
+
 /// Short human summary of the counters that matter most (shown in the alert).
 static NSString *HVDiagSummary(NSDictionary *st) {
     [gLock lock];
     NSDictionary *c = [gCounters copy];
-    NSDictionary *http = [gBuckets[@"lookupHTTP"] copy];
-    NSDictionary *errs = [gBuckets[@"lookupErrors"] copy];
+    NSString *itemHTTP = HVBucketText(gBuckets[@"itemServicesHTTP"]);
+    NSString *orderHTTP = HVBucketText(gBuckets[@"orderServicesHTTP"]);
+    NSMutableDictionary *errs = [NSMutableDictionary new];
+    [errs addEntriesFromDictionary:gBuckets[@"itemServicesErrors"] ?: @{}];
+    [errs addEntriesFromDictionary:gBuckets[@"orderServicesErrors"] ?: @{}];
     NSUInteger handledCount = gHandled.count;
     NSString *lastHandled = gHandled.lastObject;
     [gLock unlock];
-    NSMutableString *httpText = [NSMutableString new];
-    for (NSString *k in [http.allKeys sortedArrayUsingSelector:@selector(compare:)])
-        [httpText appendFormat:@"%@×%@ ", k, http[k]];
-    NSMutableString *errText = [NSMutableString new];
-    for (NSString *k in errs) [errText appendFormat:@"%@×%@ ", k, errs[k]];
     return [NSString stringWithFormat:
         @"build %s\n"
          "intercepted %@ · json %@ · handled %lu\n"
          "listings %@ · with pricing %@\n"
          "postage in feed %@ · from lookup/cache %@\n"
          "skipped %@ · rewritten %@\n"
-         "lookups sent %@ · ok w/ postage %@ · ok w/o %@\n"
-         "lookup HTTP: %@\n"
+         "item lookups %@ (postage %@ / none %@) HTTP %@\n"
+         "order lookups %@ (postage %@ / none %@) HTTP %@\n"
+         "app pricing calls: postage %@ / none %@\n"
          "lookup errors: %@\n"
          "last: %@",
         HV_BUILD,
@@ -149,8 +154,10 @@ static NSString *HVDiagSummary(NSDictionary *st) {
         st[@"listingsSeen"] ?: @0, st[@"listingsWithPricing"] ?: @0,
         st[@"listingsWithShippingInResponse"] ?: @0, st[@"listingsShippingFromCache"] ?: @0,
         st[@"listingsSkippedNoShipping"] ?: @0, st[@"listingsRewritten"] ?: @0,
-        c[@"lookupRequests"] ?: @0, c[@"lookupWithPostage"] ?: @0, c[@"lookupWithoutPostage"] ?: @0,
-        httpText.length ? httpText : @"none", errText.length ? errText : @"none", lastHandled ?: @"-"];
+        c[@"itemServicesRequests"] ?: @0, c[@"itemServicesWithPostage"] ?: @0, c[@"itemServicesWithoutPostage"] ?: @0, itemHTTP,
+        c[@"orderServicesRequests"] ?: @0, c[@"orderServicesWithPostage"] ?: @0, c[@"orderServicesWithoutPostage"] ?: @0, orderHTTP,
+        c[@"appPricingCallsWithPostage"] ?: @0, c[@"appPricingCallsWithoutPostage"] ?: @0,
+        HVBucketText(errs), lastHandled ?: @"-"];
 }
 
 static NSDictionary *_Nullable (^gStatsProvider)(void);
