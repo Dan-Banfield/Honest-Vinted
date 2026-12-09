@@ -155,6 +155,7 @@ static NSURLRequest *HVPricingRequest(NSURLRequest *original, id rawId) {
     c.host = original.URL.host;
     c.port = original.URL.port;
     c.path = kHVPricingPath;
+    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"calculate-30days-lowest-price" value:@"false"]];
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:c.URL];
     r.HTTPMethod = @"POST";
     NSSet *drop = [NSSet setWithArray:@[@"content-length", @"content-type", @"if-none-match", @"if-modified-since",
