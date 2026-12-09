@@ -117,12 +117,23 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
 }
 
 #pragma mark Postage lookup for listings the feed sent without it
+//
+// Primary: the call the app itself makes on the item page (seen on device):
+//   GET https://api.edge.vinted.com/pricing/public/api/v1/items/{id}/services
+// Backup:  POST /pricing/public/api/v1/order/services
+//          {"item_ids":[id],"services":["all"],"order_value":{amount,currency_code}}
+//          (order_value is required: "at least one of order value or seller order value must be provided").
 
-static NSString *const kHVPricingPath = @"/pricing/public/api/v1/order/services";
+static NSString *gHVPricingHost = @"api.edge.vinted.com";
 static NSDate *gHVFallbackBlockedUntil;
 static NSUInteger gHVFallbackConsecutiveFailures;
+static NSUInteger gHVItemServicesFailures;
+static NSUInteger gHVItemServicesSuccesses;
 static NSMutableSet<NSString *> *gHVFallbackTried;
 static NSLock *gHVFallbackLock;
+static NSUInteger gHVInFlight;
+static NSMutableArray *gHVQueue;
+static const NSUInteger kHVMaxInFlight = 6;
 
 + (NSURLSession *)fallbackSession {
     static NSURLSession *session;
@@ -131,17 +142,24 @@ static NSLock *gHVFallbackLock;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
         cfg.URLCache = nil;
         cfg.timeoutIntervalForRequest = 4;
-        cfg.HTTPMaximumConnectionsPerHost = 4;
         gHVBuildingInnerConfig = YES;
         session = [NSURLSession sessionWithConfiguration:cfg];
         gHVBuildingInnerConfig = NO;
-        gHVFallbackTried = [NSMutableSet new];
-        gHVFallbackLock = [NSLock new];
     });
     return session;
 }
 
+static void HVFallbackSetup(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gHVFallbackTried = [NSMutableSet new];
+        gHVFallbackLock = [NSLock new];
+        gHVQueue = [NSMutableArray new];
+    });
+}
+
 static BOOL HVFallbackAllowed(void) {
+    HVFallbackSetup();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoLookup"]) return NO;
     [gHVFallbackLock lock];
     BOOL ok = !(gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0);
@@ -149,41 +167,148 @@ static BOOL HVFallbackAllowed(void) {
     return ok;
 }
 
-static NSURLRequest *HVPricingRequest(NSURLRequest *original, id rawId) {
+typedef void (^HVSlotWork)(void (^finished)(void));
+static void HVSlotFinished(void);
+
+static void HVRunSlot(HVSlotWork work) {
+    work(^{ HVSlotFinished(); });
+}
+
+static void HVSlotFinished(void) {
+    HVSlotWork next = nil;
+    [gHVFallbackLock lock];
+    if (gHVQueue.count) { next = gHVQueue.firstObject; [gHVQueue removeObjectAtIndex:0]; }
+    else if (gHVInFlight) gHVInFlight--;
+    [gHVFallbackLock unlock];
+    if (next) HVRunSlot(next);
+}
+
+/// Runs at most kHVMaxInFlight lookups at once; `work` must call the block it is given when done.
+static void HVLimited(HVSlotWork work) {
+    [gHVFallbackLock lock];
+    BOOL runNow = gHVInFlight < kHVMaxInFlight;
+    if (runNow) gHVInFlight++;
+    else [gHVQueue addObject:[work copy]];
+    [gHVFallbackLock unlock];
+    if (runNow) HVRunSlot(work);
+}
+
+static NSMutableURLRequest *HVPricingBaseRequest(NSURLRequest *original, NSString *path) {
     NSURLComponents *c = [NSURLComponents new];
-    c.scheme = original.URL.scheme;
-    c.host = original.URL.host;
-    c.port = original.URL.port;
-    c.path = kHVPricingPath;
-    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"calculate-30days-lowest-price" value:@"false"]];
+    c.scheme = @"https";
+    [gHVFallbackLock lock];
+    c.host = gHVPricingHost;
+    [gHVFallbackLock unlock];
+    c.path = path;
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:c.URL];
-    r.HTTPMethod = @"POST";
     NSSet *drop = [NSSet setWithArray:@[@"content-length", @"content-type", @"if-none-match", @"if-modified-since",
-                                        @"range", @"accept-encoding", @"accept"]];
+                                        @"range", @"accept-encoding", @"accept", @"host"]];
     [original.allHTTPHeaderFields enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
         if (![drop containsObject:k.lowercaseString]) [r setValue:v forHTTPHeaderField:k];
     }];
-    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [r setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    id itemId = rawId;
-    if ([rawId isKindOfClass:[NSString class]]) {
-        NSScanner *sc = [NSScanner scannerWithString:rawId];
-        long long n = 0;
-        if ([sc scanLongLong:&n] && sc.isAtEnd) itemId = @(n);
-    }
-    r.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"item_ids": @[itemId], @"services": @[@"all"]} options:0 error:nil];
     [NSURLProtocol setProperty:@YES forKey:kHVHandledKey inRequest:r];
     return r;
 }
 
-/// Looks up postage for `items` (at most 40), then calls `done` exactly once
-/// (after all lookups or after 4.5 s, whichever is first).
+static NSURLRequest *HVItemServicesRequest(NSURLRequest *original, NSString *itemId) {
+    NSMutableURLRequest *r = HVPricingBaseRequest(original,
+        [NSString stringWithFormat:@"/pricing/public/api/v1/items/%@/services", itemId]);
+    r.HTTPMethod = @"GET";
+    return r;
+}
+
+static NSURLRequest *HVOrderServicesRequest(NSURLRequest *original, NSDictionary *item) {
+    NSMutableURLRequest *r = HVPricingBaseRequest(original, @"/pricing/public/api/v1/order/services");
+    NSURLComponents *c = [NSURLComponents componentsWithURL:r.URL resolvingAgainstBaseURL:NO];
+    c.queryItems = @[[NSURLQueryItem queryItemWithName:@"calculate-30days-lowest-price" value:@"false"]];
+    r.URL = c.URL;
+    r.HTTPMethod = @"POST";
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    id itemId = item[@"rawId"];
+    if ([itemId isKindOfClass:[NSString class]]) {
+        NSScanner *sc = [NSScanner scannerWithString:itemId];
+        long long n = 0;
+        if ([sc scanLongLong:&n] && sc.isAtEnd) itemId = @(n);
+    }
+    NSMutableDictionary *body = [@{@"item_ids": @[itemId], @"services": @[@"all"]} mutableCopy];
+    if (item[@"orderValue"]) body[@"order_value"] = item[@"orderValue"];
+    r.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    return r;
+}
+
+typedef NS_ENUM(NSInteger, HVLookupResult) { HVLookupFound, HVLookupNoPostage, HVLookupFailed, HVLookupBlocked };
+
+/// One HTTP lookup; reports the outcome through `done`.
+static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemId, void (^done)(HVLookupResult)) {
+    HVDiagIncrement([label stringByAppendingString:@"Requests"]);
+    [[[HVURLProtocol fallbackSession] dataTaskWithRequest:request
+                                        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        if (error) {
+            HVDiagCount([label stringByAppendingString:@"Errors"], error.localizedDescription ?: @"error");
+            done(HVLookupFailed);
+            return;
+        }
+        HVDiagCount([label stringByAppendingString:@"HTTP"], [NSString stringWithFormat:@"%ld", (long)status]);
+        NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+        if (status == 401 || status == 403 || status == 429) {
+            HVDiagSetSample([NSString stringWithFormat:@"%@ response (%ld)", label, (long)status], text ?: @"");
+            done(HVLookupBlocked);
+            return;
+        }
+        if (status < 200 || status >= 300) {
+            HVDiagSetSample([NSString stringWithFormat:@"%@ response (%ld)", label, (long)status], text ?: @"");
+            done(HVLookupFailed);
+            return;
+        }
+        id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        HVDiagSetSample([label stringByAppendingString:@" response (2xx)"],
+                        json ? [HVRewriter skeletonOfJSON:json maxLength:4000] : (text ?: @""));
+        BOOL found = json && [[HVRewriter shared] rememberPricingResponse:json forItem:itemId];
+        HVDiagIncrement([label stringByAppendingString:(found ? @"WithPostage" : @"WithoutPostage")]);
+        done(found ? HVLookupFound : HVLookupNoPostage);
+    }] resume];
+}
+
+/// Item-page call first; the order/services POST when that one is not usable.
+static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done)(void)) {
+    NSString *itemId = item[@"id"];
+    void (^record)(HVLookupResult) = ^(HVLookupResult r) {
+        [gHVFallbackLock lock];
+        if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:600]; // back off 10 min
+        gHVFallbackConsecutiveFailures = (r == HVLookupFound) ? 0 : gHVFallbackConsecutiveFailures + 1;
+        if (gHVFallbackConsecutiveFailures >= 12) gHVFallbackBlockedUntil = [NSDate distantFuture];  // give up this run
+        [gHVFallbackLock unlock];
+        done();
+    };
+    void (^orderServices)(void) = ^{
+        if (!item[@"orderValue"]) { record(HVLookupFailed); return; }
+        HVLookupOnce(HVOrderServicesRequest(original, item), @"orderServices", itemId, record);
+    };
+    [gHVFallbackLock lock];
+    BOOL itemServicesBroken = gHVItemServicesSuccesses == 0 && gHVItemServicesFailures >= 5;
+    [gHVFallbackLock unlock];
+    if (itemServicesBroken) { orderServices(); return; }
+
+    HVLookupOnce(HVItemServicesRequest(original, itemId), @"itemServices", itemId, ^(HVLookupResult r) {
+        [gHVFallbackLock lock];
+        if (r == HVLookupFound) gHVItemServicesSuccesses++;
+        else if (r == HVLookupFailed) gHVItemServicesFailures++;
+        [gHVFallbackLock unlock];
+        if (r == HVLookupFailed) orderServices();
+        else record(r);
+    });
+}
+
+/// Looks up postage for `items` (at most 60), then calls `done` exactly once
+/// (after all lookups or after 5 s, whichever is first).
 static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
-    NSURLSession *session = [HVURLProtocol fallbackSession];
+    HVFallbackSetup();
     NSMutableArray *todo = [NSMutableArray new];
     [gHVFallbackLock lock];
     for (NSDictionary *item in items) {
-        if (todo.count >= 40) break;
+        if (todo.count >= 60) break;
         if ([gHVFallbackTried containsObject:item[@"id"]]) continue;
         [gHVFallbackTried addObject:item[@"id"]];
         [todo addObject:item];
@@ -201,44 +326,41 @@ static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *origin
         [onceLock unlock];
         if (first) done();
     };
-
     for (NSDictionary *item in todo) {
-        NSString *itemId = item[@"id"];
         dispatch_group_enter(group);
-        HVDiagIncrement(@"lookupRequests");
-        NSURLSessionDataTask *task = [session dataTaskWithRequest:HVPricingRequest(original, item[@"rawId"])
-                                                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-            BOOL ok = NO;
-            if (error) {
-                HVDiagCount(@"lookupErrors", error.localizedDescription ?: @"error");
-            } else {
-                HVDiagCount(@"lookupHTTP", [NSString stringWithFormat:@"%ld", (long)status]);
-                id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-                NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
-                if (status >= 200 && status < 300) {
-                    HVDiagSetSample(@"lookup response (2xx)", text);
-                    ok = json && [[HVRewriter shared] rememberPricingResponse:json forItem:itemId];
-                    HVDiagIncrement(ok ? @"lookupWithPostage" : @"lookupWithoutPostage");
-                } else {
-                    HVDiagSetSample([NSString stringWithFormat:@"lookup response (%ld)", (long)status], text);
-                }
+        HVLimited(^(void (^slotDone)(void)) {
+            if (!HVFallbackAllowed()) {
+                [gHVFallbackLock lock];
+                [gHVFallbackTried removeObject:item[@"id"]]; // not attempted: try again later
+                [gHVFallbackLock unlock];
+                slotDone();
+                dispatch_group_leave(group);
+                return;
             }
-            [gHVFallbackLock lock];
-            gHVFallbackConsecutiveFailures = ok ? 0 : gHVFallbackConsecutiveFailures + 1;
-            if (status == 401 || status == 403 || status == 429) {
-                gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:600];  // back off 10 min
-            } else if (gHVFallbackConsecutiveFailures >= 8) {
-                gHVFallbackBlockedUntil = [NSDate distantFuture];                     // endpoint not working
-            }
-            [gHVFallbackLock unlock];
-            dispatch_group_leave(group);
-        }];
-        [task resume];
+            HVLookupItem(item, original, ^{
+                slotDone();
+                dispatch_group_leave(group);
+            });
+        });
     }
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
+}
+
+/// The app's own item-page pricing call: cache its postage for that item.
+static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
+    NSArray<NSString *> *parts = http.URL.pathComponents;   // "/", "pricing", "public", "api", "v1", "items", id, "services"
+    NSUInteger i = [parts indexOfObject:@"items"];
+    if (![parts containsObject:@"pricing"] || i == NSNotFound || i + 2 >= parts.count ||
+        ![parts[i + 2] isEqualToString:@"services"]) return;
+    HVFallbackSetup();
+    [gHVFallbackLock lock];
+    gHVPricingHost = http.URL.host ?: gHVPricingHost;
+    [gHVFallbackLock unlock];
+    HVDiagSetSample(@"app pricing call (2xx)", [HVRewriter skeletonOfJSON:root maxLength:4000]);
+    BOOL found = [[HVRewriter shared] rememberPricingResponse:root forItem:parts[i + 1]];
+    HVDiagIncrement(found ? @"appPricingCallsWithPostage" : @"appPricingCallsWithoutPostage");
 }
 
 - (void)startLoading {
@@ -303,9 +425,15 @@ static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *origin
         id root = [rw mutableJSONFromData:data];
         if (!root) { finish(data, @"unparsable"); return; }
         HVDiagIncrement(@"jsonResponses");
+        HVLearnFromAppPricingCall(http, root);
 
         void (^rewriteAndFinish)(NSString *) = ^(NSString *prefix) {
             NSUInteger n = [rw rewriteJSONObject:root];
+            if (n == 0 && data.length > 8000) {
+                // Big response with no recognised listings: keep its structure for the report.
+                NSString *key = [@"unrecognised " stringByAppendingString:http.URL.path ?: @"?"];
+                HVDiagSetSample(key, [HVRewriter skeletonOfJSON:root maxLength:5000]);
+            }
             NSData *out = n ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
             finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu", prefix ?: @"", (unsigned long)n]);
         };
