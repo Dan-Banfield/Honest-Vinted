@@ -24,6 +24,13 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Default HVRewriteModeMinimal.
 @property (atomic, assign) HVRewriteMode mode;
 
+/// How long a looked-up postage price is trusted (default 6 h).
+@property (atomic, assign) NSTimeInterval cacheMaxAge;
+
+/// Persist the postage cache between launches (entries older than cacheMaxAge are dropped).
+- (void)loadShippingCacheFromURL:(NSURL *)url;
+- (void)saveShippingCacheToURL:(NSURL *)url;
+
 /// Parses `data` as JSON, rewrites listing prices and returns the re-serialised
 /// JSON. Returns nil when the payload is not JSON or nothing was changed.
 - (nullable NSData *)rewriteJSONData:(NSData *)data;
