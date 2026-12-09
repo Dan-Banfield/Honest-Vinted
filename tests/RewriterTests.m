@@ -179,6 +179,40 @@ static void TestIdempotentAndNonJSON(void) {
           "unrelated JSON returns nil");
 }
 
+static void TestLookupFallback(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // Homepage item without a pricing block (the case seen on device).
+    NSString *json = [NSString stringWithFormat:
+        @"{\"items\":[{\"id\":701,\"title\":\"Hollister\",\"price\":%@,\"service_fee\":%@,\"total_item_price\":%@,"
+         "\"content_source\":\"homepage\",\"item_box\":{\"first_line\":\"Hollister\"}},"
+         "%@]}",
+        Money(@"5.00"), Money(@"0.95"), Money(@"5.95"), Listing(@"702", @"3.00", @"0.85", @"2.00", @"{}", nil)];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    NSArray *missing = [rw listingsMissingShippingIn:root];
+    CHECK(missing.count == 1 && [missing[0][@"id"] isEqualToString:@"701"], "only 701 lacks postage (%lu)",
+          (unsigned long)missing.count);
+    CHECK([missing[0][@"rawId"] isEqual:@701], "raw id kept");
+
+    // Pricing-service response: a bare ItemPricing, home 2.99 / pick-up point 1.75.
+    NSString *pricing = [NSString stringWithFormat:
+        @"{\"buyer_protection\":%@,\"shipping\":{\"final_price\":%@,\"original_price\":%@,"
+         "\"options\":{\"home\":%@,\"pickup\":%@}},\"order_price\":%@,\"total_price\":%@,\"missing_data\":false}",
+        Fee(@"0.95"), Money(@"2.99"), Money(@"2.99"), Fee(@"2.99"), Fee(@"1.75"), Money(@"5.00"), Money(@"5.95")];
+    CHECK([rw rememberPricingResponse:Parse(pricing) forItem:@"701"], "pricing response accepted");
+    CHECK([rw listingsMissingShippingIn:root].count == 0, "nothing missing after lookup");
+    CHECK([rw rewriteJSONObject:root] == 2, "both rewritten");
+    // 5.95 incl. + 1.75 cheapest = 7.70, matching Vinted's checkout total.
+    CHECK([Amount(root[@"items"][0][@"price"]) isEqualToString:@"7.7"], "looked-up total = %s",
+          Amount(root[@"items"][0][@"price"]).UTF8String);
+
+    // Wrapped response shape is found too.
+    NSString *wrapped = [NSString stringWithFormat:@"{\"pricing\":%@}", pricing];
+    CHECK([rw rememberPricingResponse:Parse(wrapped) forItem:@"703"], "wrapped pricing response accepted");
+    CHECK(![rw rememberPricingResponse:Parse(@"{\"code\":0}") forItem:@"704"], "junk rejected");
+    CHECK([[rw statsSnapshot][@"listingsRewritten"] unsignedIntegerValue] > 0, "stats counted");
+}
+
 int main(void) {
     @autoreleasepool {
         TestCatalogue();
@@ -188,6 +222,7 @@ int main(void) {
         TestItemDetailsUntouched();
         TestMissingDataAndCurrency();
         TestIdempotentAndNonJSON();
+        TestLookupFallback();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

@@ -144,6 +144,36 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
 @implementation HVRewriter {
     NSMutableDictionary<NSString *, NSArray *> *_shippingCache; // id -> @[amount, currency]
     NSLock *_lock;
+    NSMutableDictionary<NSString *, NSNumber *> *_stats;
+    NSString *_sampleListing;
+}
+
+- (void)bump:(NSString *)key {
+    [_lock lock];
+    _stats[key] = @(_stats[key].unsignedIntegerValue + 1);
+    [_lock unlock];
+}
+
+- (NSDictionary<NSString *, id> *)statsSnapshot {
+    [_lock lock];
+    NSMutableDictionary *out = [_stats mutableCopy];
+    out[@"shippingCacheSize"] = @(_shippingCache.count);
+    if (_sampleListing) out[@"sampleListing"] = _sampleListing;
+    [_lock unlock];
+    return out;
+}
+
+- (void)captureSample:(NSDictionary *)listing {
+    [_lock lock];
+    BOOL have = _sampleListing != nil;
+    [_lock unlock];
+    if (have) return;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:listing options:NSJSONWritingSortedKeys error:nil];
+    NSString *s = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    if (s.length > 6000) s = [[s substringToIndex:6000] stringByAppendingString:@"…"];
+    [_lock lock];
+    if (!_sampleListing) _sampleListing = s;
+    [_lock unlock];
 }
 
 + (instancetype)shared {
@@ -157,6 +187,7 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     if ((self = [super init])) {
         _shippingCache = [NSMutableDictionary new];
         _lock = [NSLock new];
+        _stats = [NSMutableDictionary new];
     }
     return self;
 }
@@ -186,18 +217,84 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     return entry[0];
 }
 
-- (nullable NSData *)rewriteJSONData:(NSData *)data {
+- (nullable id)mutableJSONFromData:(NSData *)data {
     if (data.length < 2) return nil;
     const char first = ((const char *)data.bytes)[0];
     if (first != '{' && first != '[' && first != ' ' && first != '\n' && first != '\r' && first != '\t') return nil;
-
     NSError *error = nil;
     id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&error];
-    if (!root || error) return nil;
+    return error ? nil : root;
+}
+
+- (nullable NSData *)rewriteJSONData:(NSData *)data {
+    id root = [self mutableJSONFromData:data];
+    if (!root) return nil;
     if ([self rewriteJSONObject:root] == 0) return nil;
+    NSError *error = nil;
 
     NSData *out = [NSJSONSerialization dataWithJSONObject:root options:0 error:&error];
     return error ? nil : out;
+}
+
+- (void)collectMissing:(id)node depth:(NSUInteger)depth into:(NSMutableArray *)out seen:(NSMutableSet *)seen {
+    if (depth > kHVMaxDepth) return;
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = node;
+        if (HVLooksLikeListing(d) && d[kHVMarkerKey] == nil) {
+            NSString *itemId = HVString(d[@"id"]);
+            NSString *currency = HVString(((NSDictionary *)d[@"price"])[@"currency_code"]);
+            id pricing = d[@"pricing"];
+            BOOL usable = HVIsDict(pricing) && ![((NSDictionary *)pricing)[@"missing_data"] boolValue];
+            BOOL hasShipping = usable && HVCheapestShipping(((NSDictionary *)pricing)[@"shipping"], currency) != nil;
+            if (itemId.length && !hasShipping && ![self cachedShippingForItem:itemId currency:currency] &&
+                ![seen containsObject:itemId]) {
+                [seen addObject:itemId];
+                [out addObject:@{@"id": itemId, @"rawId": d[@"id"]}];
+            }
+        }
+        for (id v in [d allValues]) [self collectMissing:v depth:depth + 1 into:out seen:seen];
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) [self collectMissing:v depth:depth + 1 into:out seen:seen];
+    }
+}
+
+- (NSArray<NSDictionary *> *)listingsMissingShippingIn:(id)root {
+    NSMutableArray *out = [NSMutableArray new];
+    [self collectMissing:root depth:0 into:out seen:[NSMutableSet new]];
+    return out;
+}
+
+/// First dictionary in the tree that has a "shipping" fee object.
+static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
+    if (depth > 8) return nil;
+    if ([node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = node;
+        if (HVIsDict(d[@"shipping"]) && (d[@"order_price"] || d[@"buyer_protection"] || d[@"total_price"] ||
+                                         ((NSDictionary *)d[@"shipping"])[@"final_price"])) {
+            return d;
+        }
+        for (id v in [d allValues]) {
+            NSDictionary *found = HVFindPricing(v, depth + 1);
+            if (found) return found;
+        }
+    } else if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) {
+            NSDictionary *found = HVFindPricing(v, depth + 1);
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId {
+    NSDictionary *pricing = HVFindPricing(json, 0);
+    if (!pricing || [pricing[@"missing_data"] boolValue]) return NO;
+    NSDictionary *shipping = pricing[@"shipping"];
+    NSString *currency = HVString(((NSDictionary *)shipping[@"final_price"])[@"currency_code"]);
+    NSDecimalNumber *cheapest = HVCheapestShipping(shipping, currency);
+    if (!cheapest) return NO;
+    [self rememberShipping:cheapest currency:currency forItem:itemId];
+    return YES;
 }
 
 - (NSUInteger)rewriteJSONObject:(id)object {
@@ -228,6 +325,8 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
 /// Returns YES if the listing was rewritten.
 - (BOOL)rewriteListing:(NSMutableDictionary *)d {
     if (d[kHVMarkerKey] != nil) return NO;
+    [self bump:@"listingsSeen"];
+    [self captureSample:d];
 
     NSDictionary *price = d[@"price"];
     NSString *currency = HVString(price[@"currency_code"]);
@@ -236,6 +335,7 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     id pricingObj = d[@"pricing"];
     NSDictionary *pricing = HVIsDict(pricingObj) ? pricingObj : nil;
     BOOL pricingUsable = pricing && ![pricing[@"missing_data"] boolValue];
+    if (pricing) [self bump:@"listingsWithPricing"];
 
     // 1. Item price + buyer protection.
     NSDecimalNumber *itemAndProtection = nil;
@@ -262,13 +362,18 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     NSDecimalNumber *shipping = nil;
     if (pricingUsable) shipping = HVCheapestShipping(pricing[@"shipping"], currency);
     if (shipping) {
+        [self bump:@"listingsWithShippingInResponse"];
         [self rememberShipping:shipping currency:currency forItem:itemId];
     } else {
         shipping = [self cachedShippingForItem:itemId currency:currency];
+        if (shipping) [self bump:@"listingsShippingFromCache"];
     }
     // Without a known postage price the result would not be "what I pay",
     // so leave the card as Vinted sent it.
-    if (!shipping) return NO;
+    if (!shipping) {
+        [self bump:@"listingsSkippedNoShipping"];
+        return NO;
+    }
 
     NSDecimalNumber *total = [itemAndProtection decimalNumberByAdding:shipping];
     NSString *amount = HVFormat(total);
@@ -291,6 +396,7 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
     }
 
     d[kHVMarkerKey] = @YES;
+    [self bump:@"listingsRewritten"];
     return YES;
 }
 

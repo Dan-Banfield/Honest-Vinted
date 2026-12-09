@@ -1,6 +1,7 @@
 NAME        := HonestVinted
 BUILD       := build
-SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m
+SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m
+BUILD_TAG   := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 MIN_IOS     := 15.0
 
 IOS_SDK     := $(shell xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)
@@ -13,12 +14,12 @@ all: dylib
 
 dylib: $(BUILD)/$(NAME).dylib
 
-$(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h
+$(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
 	@mkdir -p $(BUILD)
 	$(IOS_CC) -arch arm64 -isysroot "$(IOS_SDK)" -miphoneos-version-min=$(MIN_IOS) \
-		-fobjc-arc -O2 $(WARN) -dynamiclib \
+		-fobjc-arc -O2 $(WARN) -dynamiclib -DHV_BUILD='"$(BUILD_TAG)"' \
 		-install_name @rpath/$(NAME).dylib \
-		-framework Foundation \
+		-framework Foundation -framework UIKit \
 		-o $@ $(SOURCES)
 	codesign --force --sign - $@
 
