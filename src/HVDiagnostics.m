@@ -120,27 +120,86 @@ NSString *HVDiagReport(NSDictionary *rewriterStats) {
     return r;
 }
 
+/// Short human summary of the counters that matter most (shown in the alert).
+static NSString *HVDiagSummary(NSDictionary *st) {
+    [gLock lock];
+    NSDictionary *c = [gCounters copy];
+    NSDictionary *http = [gBuckets[@"lookupHTTP"] copy];
+    NSDictionary *errs = [gBuckets[@"lookupErrors"] copy];
+    NSUInteger handledCount = gHandled.count;
+    NSString *lastHandled = gHandled.lastObject;
+    [gLock unlock];
+    NSMutableString *httpText = [NSMutableString new];
+    for (NSString *k in [http.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        [httpText appendFormat:@"%@×%@ ", k, http[k]];
+    NSMutableString *errText = [NSMutableString new];
+    for (NSString *k in errs) [errText appendFormat:@"%@×%@ ", k, errs[k]];
+    return [NSString stringWithFormat:
+        @"build %s\n"
+         "intercepted %@ · json %@ · handled %lu\n"
+         "listings %@ · with pricing %@\n"
+         "postage in feed %@ · from lookup/cache %@\n"
+         "skipped %@ · rewritten %@\n"
+         "lookups sent %@ · ok w/ postage %@ · ok w/o %@\n"
+         "lookup HTTP: %@\n"
+         "lookup errors: %@\n"
+         "last: %@",
+        HV_BUILD,
+        c[@"requestsIntercepted"] ?: @0, c[@"jsonResponses"] ?: @0, (unsigned long)handledCount,
+        st[@"listingsSeen"] ?: @0, st[@"listingsWithPricing"] ?: @0,
+        st[@"listingsWithShippingInResponse"] ?: @0, st[@"listingsShippingFromCache"] ?: @0,
+        st[@"listingsSkippedNoShipping"] ?: @0, st[@"listingsRewritten"] ?: @0,
+        c[@"lookupRequests"] ?: @0, c[@"lookupWithPostage"] ?: @0, c[@"lookupWithoutPostage"] ?: @0,
+        httpText.length ? httpText : @"none", errText.length ? errText : @"none", lastHandled ?: @"-"];
+}
+
+static NSDictionary *_Nullable (^gStatsProvider)(void);
+
+static void HVDiagSaveReport(void) {
+    NSString *report = HVDiagReport(gStatsProvider ? gStatsProvider() : nil);
+    NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    [report writeToURL:[docs URLByAppendingPathComponent:@"HonestVinted-report.txt"] atomically:YES
+              encoding:NSUTF8StringEncoding error:nil];
+}
+
 #pragma mark - Overlay
 
+/// Windows that never take key status (since iOS 15 a tapped window becomes key,
+/// which broke presenting from the app's key window).
+@interface HVPassiveWindow : UIWindow
+@end
+@implementation HVPassiveWindow
+- (BOOL)canBecomeKeyWindow { return NO; }
+@end
+
 static UIWindow *gBadgeWindow;
-static NSDictionary *_Nullable (^gStatsProvider)(void);
 
 @interface HVBadgeController : UIViewController
 @property (nonatomic, strong) UIButton *button;
 @property (nonatomic, strong) NSTimer *timer;
 @end
 
-static UIViewController *HVTopController(void) {
-    UIWindow *key = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.isKeyWindow && w != gBadgeWindow) key = w;
-        }
-    }
-    UIViewController *vc = key.rootViewController;
-    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) vc = vc.presentedViewController;
-    return vc;
+static UIWindow *gAlertWindow;
+
+static void HVPresentInOwnWindow(UIAlertController *alert) {
+    UIWindowScene *scene = gBadgeWindow.windowScene;
+    if (!scene) return;
+    UIWindow *w = [[HVPassiveWindow alloc] initWithWindowScene:scene];
+    w.frame = scene.coordinateSpace.bounds;
+    w.windowLevel = UIWindowLevelAlert + 2;
+    UIViewController *root = [UIViewController new];
+    root.view.backgroundColor = UIColor.clearColor;
+    w.rootViewController = root;
+    w.hidden = NO;
+    gAlertWindow = w;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [root presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static void HVDismissAlertWindow(void) {
+    gAlertWindow.hidden = YES;
+    gAlertWindow = nil;
 }
 
 @implementation HVBadgeController
@@ -155,6 +214,7 @@ static UIViewController *HVTopController(void) {
     b.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
     [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [b addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    [b addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressed:)]];
     [self.view addSubview:b];
     self.button = b;
     [self refresh];
@@ -162,6 +222,8 @@ static UIViewController *HVTopController(void) {
 }
 
 - (void)refresh {
+    static NSUInteger ticks = 0;
+    if (++ticks % 7 == 0) HVDiagSaveReport();   // keep Documents/HonestVinted-report.txt current
     NSDictionary *s = gStatsProvider ? gStatsProvider() : nil;
     NSUInteger seen = [s[@"listingsSeen"] unsignedIntegerValue];
     NSUInteger done = [s[@"listingsRewritten"] unsignedIntegerValue];
@@ -173,26 +235,37 @@ static UIViewController *HVTopController(void) {
     self.button.backgroundColor = c;
 }
 
+- (void)copyReport {
+    NSString *report = HVDiagReport(gStatsProvider ? gStatsProvider() : nil);
+    UIPasteboard.generalPasteboard.string = report;
+    HVDiagSaveReport();
+}
+
+- (void)longPressed:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    [self copyReport];
+    [self.button setTitle:@"Copied ✓" forState:UIControlStateNormal];
+    [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
+}
+
 - (void)tapped {
-    NSDictionary *s = gStatsProvider ? gStatsProvider() : nil;
-    NSString *msg = [NSString stringWithFormat:
-        @"Listings seen: %@\nwith pricing block: %@\npostage in response: %@\npostage from lookup/cache: %@\nskipped (no postage): %@\nrewritten: %@\n\nTap “Copy report” and paste it to whoever is debugging this.",
-        s[@"listingsSeen"] ?: @0, s[@"listingsWithPricing"] ?: @0, s[@"listingsWithShippingInResponse"] ?: @0,
-        s[@"listingsShippingFromCache"] ?: @0, s[@"listingsSkippedNoShipping"] ?: @0, s[@"listingsRewritten"] ?: @0];
+    if (gAlertWindow) return;
+    NSString *msg = HVDiagSummary(gStatsProvider ? gStatsProvider() : nil);
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Honest Vinted" message:msg
                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Copy report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *report = HVDiagReport(gStatsProvider ? gStatsProvider() : nil);
-        UIPasteboard.generalPasteboard.string = report;
-        NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-        [report writeToURL:[docs URLByAppendingPathComponent:@"HonestVinted-report.txt"] atomically:YES
-                  encoding:NSUTF8StringEncoding error:nil];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:@"Copy full report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [weakSelf copyReport];
+        HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Hide badge" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         gBadgeWindow.hidden = YES;
+        HVDismissAlertWindow();
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
-    [HVTopController() presentViewController:a animated:YES completion:nil];
+    [a addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+        HVDismissAlertWindow();
+    }]];
+    HVPresentInOwnWindow(a);
 }
 
 @end
@@ -206,7 +279,7 @@ static void HVShowBadge(void) {
     }
     if (!scene) return;
     CGRect bounds = scene.coordinateSpace.bounds;
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    UIWindow *w = [[HVPassiveWindow alloc] initWithWindowScene:scene];
     w.frame = CGRectMake(CGRectGetWidth(bounds) - 104, CGRectGetHeight(bounds) - 150, 96, 28);
     w.windowLevel = UIWindowLevelAlert + 1;
     w.rootViewController = [HVBadgeController new];
