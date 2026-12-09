@@ -55,8 +55,12 @@ static NSArray<NSString *> *HVEntitledGroups(void) {
         if ([obj isKindOfClass:[NSArray class]]) {
             NSMutableArray *ok = [NSMutableArray new];
             for (id g in (NSArray *)obj) {
-                // A wildcard entry ("TEAM.*") can't be used as a concrete group.
-                if ([g isKindOfClass:[NSString class]] && ![g containsString:@"*"]) [ok addObject:g];
+                // A wildcard entry ("TEAM.*") can't be used as a concrete group, and
+                // "com.apple.token" is the system CryptoTokenKit group, not a place
+                // to keep items (seen on device: re-signed apps may list only that one).
+                if (![g isKindOfClass:[NSString class]] || [g containsString:@"*"] ||
+                    [g isEqualToString:(__bridge NSString *)kSecAttrAccessGroupToken]) continue;
+                [ok addObject:g];
             }
             groups = ok;
         }
@@ -115,13 +119,17 @@ typedef OSStatus (^HVKCCall)(CFDictionaryRef query, CFDictionaryRef attrs);
 
 /// Runs a SecItem call with a usable access group. If iOS still answers
 /// errSecMissingEntitlement (-34018), retries without the group (the app's
-/// default group), then also without kSecAttrSynchronizable.
+/// default group), then also without kSecAttrSynchronizable. Reads that come back
+/// errSecItemNotFound with a rewritten group are retried without the group too.
 static OSStatus HVKCRun(NSString *op, CFDictionaryRef query, CFDictionaryRef attrs, HVKCCall call) {
     CFDictionaryRef q = HVCopyFixedQuery(query);
     CFDictionaryRef a = HVCopyFixedQuery(attrs);
     OSStatus s = call(q ?: query, a ?: attrs);
     HVKCLog(op, query, q ?: query, s, 0);
-    for (int attempt = 1; s == errSecMissingEntitlement && attempt <= 2; attempt++) {
+    // Also retry "not found" for a rewritten group: an item saved by an earlier
+    // build may sit in the default group.
+    BOOL notFoundRetry = (q != NULL) && s == errSecItemNotFound && ![op isEqualToString:@"add"];
+    for (int attempt = 1; (s == errSecMissingEntitlement || (notFoundRetry && attempt == 1)) && attempt <= 2; attempt++) {
         CFStringRef key = attempt == 1 ? kSecAttrAccessGroup : kSecAttrSynchronizable;
         CFDictionaryRef base = q ?: query;
         CFDictionaryRef q2 = HVCopyWithout(base, key);
