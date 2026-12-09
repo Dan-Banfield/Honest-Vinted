@@ -24,6 +24,7 @@
 #import <os/log.h>
 #import <string.h>
 #import "HVDiagnostics.h"
+#import <objc/runtime.h>
 
 static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
 static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
@@ -159,10 +160,16 @@ static void HVRebindSection(const struct section_64 *sect, intptr_t slide, const
     }
 }
 
+/// "/private/var/…" and "/var/…" are the same place; dyld and NSBundle may use either.
+static const char *HVStripPrivate(const char *path) {
+    return strncmp(path, "/private/", 9) == 0 ? path + 8 : path;
+}
+
 static void HVRebindImage(const struct mach_header *header, intptr_t slide) {
     Dl_info info;
     if (!dladdr(header, &info) || !info.dli_fname) return;
-    if (!gBundlePath || strncmp(info.dli_fname, gBundlePath, gBundlePathLen) != 0) return;
+    if (!gBundlePath || strncmp(HVStripPrivate(info.dli_fname), gBundlePath, gBundlePathLen) != 0) return;
+    HVDiagIncrement(@"keychainImagesScanned");
     if (header->magic != MH_MAGIC_64) return;
 
     const struct segment_command_64 *linkedit = NULL;
@@ -215,7 +222,7 @@ void HVInstallKeychainFix(void) {
 
     NSString *bundle = [NSBundle.mainBundle.bundlePath stringByAppendingString:@"/"];
     if (!bundle.length) return;
-    gBundlePath = strdup(bundle.fileSystemRepresentation);
+    gBundlePath = strdup(HVStripPrivate(bundle.fileSystemRepresentation));
     gBundlePathLen = strlen(gBundlePath);
 
     gRebindings[0] = (HVRebinding){"SecItemAdd", (void *)hv_SecItemAdd};
@@ -224,8 +231,39 @@ void HVInstallKeychainFix(void) {
     gRebindings[3] = (HVRebinding){"SecItemDelete", (void *)hv_SecItemDelete};
 
     HVEntitledGroups(); // resolve once, before the app's first keychain call
+    HVDiagCount(@"keychainEntitledGroups", [NSString stringWithFormat:@"%lu", (unsigned long)HVEntitledGroups().count]);
     // Called for every image already loaded, then for each new one.
     _dyld_register_func_for_add_image(HVRebindImage);
     os_log(OS_LOG_DEFAULT, "Honest Vinted: keychain group fix installed (%lu entitled groups)",
            (unsigned long)HVEntitledGroups().count);
+}
+
+#pragma mark - App group container
+
+// The app also uses the app group "group.lt.vinted.vinted". A re-signed app isn't
+// entitled to it, so -containerURLForSecurityApplicationGroupIdentifier: returns
+// nil and anything the app keeps there is lost. Give it a folder inside the
+// app's own container instead (only when the real call returns nil).
+
+static NSURL *HVFallbackGroupContainer(NSString *groupId) {
+    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                          inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [[support URLByAppendingPathComponent:@"HonestVintedAppGroups" isDirectory:YES]
+                  URLByAppendingPathComponent:groupId isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+void HVInstallAppGroupFix(void) {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoKeychainFix"]) return;
+    SEL sel = @selector(containerURLForSecurityApplicationGroupIdentifier:);
+    Method m = class_getInstanceMethod([NSFileManager class], sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^NSURL *(NSFileManager *fm, NSString *groupId) {
+        NSURL *url = ((NSURL * (*)(id, SEL, NSString *))orig)(fm, sel, groupId);
+        if (url || !groupId.length) return url;
+        HVDiagIncrement(@"appGroupFallbacks");
+        return HVFallbackGroupContainer(groupId);
+    }));
 }

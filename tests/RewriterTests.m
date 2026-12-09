@@ -299,6 +299,29 @@ static void TestModes(void) {
     rw.mode = HVRewriteModeMinimal;
 }
 
+static void TestCachePersistence(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    NSString *pricing = [NSString stringWithFormat:@"{\"shipping\":{\"final_price\":%@,\"options\":{}},\"order_price\":%@}",
+                         Money(@"1.99"), Money(@"4.00")];
+    CHECK([rw rememberPricingResponse:Parse(pricing) forItem:@"1201"], "cached");
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"hv-cache-test.plist"]];
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    [rw saveShippingCacheToURL:url];
+    [rw clearShippingCache];
+    [rw loadShippingCacheFromURL:url];
+    NSString *json = [NSString stringWithFormat:@"{\"items\":[{\"id\":1201,\"price\":%@,\"total_item_price\":%@,\"item_box\":{}}]}",
+                      Money(@"4.00"), Money(@"4.90")];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "postage survives a relaunch");
+    CHECK([Amount(root[@"items"][0][@"price"]) isEqualToString:@"6.89"], "4.90 + 1.99 = %s",
+          Amount(root[@"items"][0][@"price"]).UTF8String);
+    rw.cacheMaxAge = 0;   // everything is stale
+    root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 0, "stale postage is not used");
+    rw.cacheMaxAge = 6 * 3600;
+}
+
 int main(void) {
     @autoreleasepool {
         TestCatalogue();
@@ -313,6 +336,7 @@ int main(void) {
         TestPricingOnlyListingAndOrderValue();
         TestSkeleton();
         TestModes();
+        TestCachePersistence();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

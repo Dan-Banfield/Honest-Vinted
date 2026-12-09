@@ -214,6 +214,7 @@ static NSString *HVListingCurrency(NSDictionary *d) {
     NSLock *_lock;
     NSMutableDictionary<NSString *, NSNumber *> *_stats;
     NSMutableDictionary<NSString *, NSString *> *_samples; // key signature -> JSON
+    BOOL _cacheDirty;
 }
 
 - (void)bump:(NSString *)key {
@@ -295,6 +296,7 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
         _lock = [NSLock new];
         _stats = [NSMutableDictionary new];
         _samples = [NSMutableDictionary new];
+        _cacheMaxAge = 6 * 3600;
     }
     return self;
 }
@@ -309,7 +311,8 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
     if (!itemId.length || !amount) return;
     [_lock lock];
     if (_shippingCache.count >= kHVMaxCacheEntries) [_shippingCache removeAllObjects];
-    _shippingCache[itemId] = @[amount, currency ?: @""];
+    _shippingCache[itemId] = @[amount, currency ?: @"", [NSDate date]];
+    _cacheDirty = YES;
     [_lock unlock];
 }
 
@@ -319,9 +322,42 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
     NSArray *entry = _shippingCache[itemId];
     [_lock unlock];
     if (!entry) return nil;
+    NSDate *when = entry.count > 2 ? entry[2] : nil;
+    if (when && -when.timeIntervalSinceNow > self.cacheMaxAge) return nil;   // postage offers change
     NSString *cachedCurrency = entry[1];
     if (currency.length && cachedCurrency.length && ![cachedCurrency isEqualToString:currency]) return nil;
     return entry[0];
+}
+
+- (void)loadShippingCacheFromURL:(NSURL *)url {
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfURL:url];
+    if (![saved isKindOfClass:[NSDictionary class]]) return;
+    NSMutableDictionary *loaded = [NSMutableDictionary new];
+    [saved enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+        if (![key isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSArray class]] || [value count] < 3) return;
+        NSArray *v = value;
+        NSDecimalNumber *amount = HVDecimal(v[0]);
+        if (!amount || ![v[1] isKindOfClass:[NSString class]] || ![v[2] isKindOfClass:[NSDate class]]) return;
+        if (-[(NSDate *)v[2] timeIntervalSinceNow] > self.cacheMaxAge) return;
+        loaded[key] = @[amount, v[1], v[2]];
+    }];
+    [_lock lock];
+    for (NSString *k in loaded) if (!_shippingCache[k]) _shippingCache[k] = loaded[k];
+    [_lock unlock];
+}
+
+- (void)saveShippingCacheToURL:(NSURL *)url {
+    [_lock lock];
+    if (!_cacheDirty) { [_lock unlock]; return; }
+    _cacheDirty = NO;
+    NSMutableDictionary *out = [NSMutableDictionary new];
+    [_shippingCache enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSArray *v, BOOL *stop) {
+        NSDate *when = v.count > 2 ? v[2] : [NSDate date];
+        if (-when.timeIntervalSinceNow > self.cacheMaxAge) return;
+        out[key] = @[HVFormat(v[0]), v[1], when];
+    }];
+    [_lock unlock];
+    [out writeToURL:url atomically:YES];
 }
 
 - (nullable id)mutableJSONFromData:(NSData *)data {

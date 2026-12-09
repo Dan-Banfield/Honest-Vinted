@@ -133,7 +133,9 @@ static NSMutableSet<NSString *> *gHVFallbackTried;
 static NSLock *gHVFallbackLock;
 static NSUInteger gHVInFlight;
 static NSMutableArray *gHVQueue;
-static const NSUInteger kHVMaxInFlight = 6;
+static const NSUInteger kHVMaxInFlight = 8;
+static const NSUInteger kHVMaxLookupsPerResponse = 150;
+static const double kHVLookupBudget = 6.0;   // seconds a response waits for postage
 
 + (NSURLSession *)fallbackSession {
     static NSURLSession *session;
@@ -147,6 +149,27 @@ static const NSUInteger kHVMaxInFlight = 6;
         gHVBuildingInnerConfig = NO;
     });
     return session;
+}
+
+static NSURL *HVShippingCacheURL(void) {
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    return [caches URLByAppendingPathComponent:@"HonestVinted-postage.plist"];
+}
+
+/// Writes the postage cache at most every 10 s.
+static void HVSaveShippingCacheSoon(void) {
+    static dispatch_queue_t queue;
+    static BOOL pending;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("honestvinted.cache", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        if (pending) return;
+        pending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), queue, ^{
+            pending = NO;
+            [[HVRewriter shared] saveShippingCacheToURL:HVShippingCacheURL()];
+        });
+    });
 }
 
 static void HVFallbackSetup(void) {
@@ -276,7 +299,9 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
     NSString *itemId = item[@"id"];
     void (^record)(HVLookupResult) = ^(HVLookupResult r) {
         [gHVFallbackLock lock];
-        if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:600]; // back off 10 min
+        if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:120]; // back off 2 min
+        // Not answered: let a later page load try this item again.
+        if (r == HVLookupFailed || r == HVLookupBlocked) [gHVFallbackTried removeObject:itemId];
         gHVFallbackConsecutiveFailures = (r == HVLookupFound) ? 0 : gHVFallbackConsecutiveFailures + 1;
         if (gHVFallbackConsecutiveFailures >= 12) gHVFallbackBlockedUntil = [NSDate distantFuture];  // give up this run
         [gHVFallbackLock unlock];
@@ -301,14 +326,15 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
     });
 }
 
-/// Looks up postage for `items` (at most 60), then calls `done` exactly once
-/// (after all lookups or after 5 s, whichever is first).
+/// Looks up postage for `items` (at most kHVMaxLookupsPerResponse), then calls `done`
+/// exactly once (after all lookups or after kHVLookupBudget, whichever is first).
+/// Lookups still running at that point finish in the background and fill the cache.
 static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
     HVFallbackSetup();
     NSMutableArray *todo = [NSMutableArray new];
     [gHVFallbackLock lock];
     for (NSDictionary *item in items) {
-        if (todo.count >= 60) break;
+        if (todo.count >= kHVMaxLookupsPerResponse) break;
         if ([gHVFallbackTried containsObject:item[@"id"]]) continue;
         [gHVFallbackTried addObject:item[@"id"]];
         [todo addObject:item];
@@ -344,7 +370,8 @@ static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *origin
         });
     }
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ HVSaveShippingCacheSoon(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHVLookupBudget * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
 }
 
@@ -361,6 +388,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     HVDiagSetSample(@"app pricing call (2xx)", [HVRewriter skeletonOfJSON:root maxLength:4000]);
     BOOL found = [[HVRewriter shared] rememberPricingResponse:root forItem:parts[i + 1]];
     HVDiagIncrement(found ? @"appPricingCallsWithPostage" : @"appPricingCallsWithoutPostage");
+    if (found) HVSaveShippingCacheSoon();
 }
 
 - (void)startLoading {
@@ -494,6 +522,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 
 void HVInstallSideloadFixes(void);
 void HVInstallKeychainFix(void);
+void HVInstallAppGroupFix(void);
 
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
@@ -542,10 +571,14 @@ __attribute__((constructor)) static void HVInit(void) {
         HVInstallSideloadFixes();
         @try {
             HVInstallKeychainFix();   // stay signed in after re-signing
+            HVInstallAppGroupFix();
         } @catch (__unused NSException *e) {
         }
 
         @try {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                [[HVRewriter shared] loadShippingCacheFromURL:HVShippingCacheURL()];
+            });
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
             HVHookSessionFactories();                           // every other session
             HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });
