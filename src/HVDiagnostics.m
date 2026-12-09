@@ -91,11 +91,14 @@ void HVDiagSetSample(NSString *key, NSString *value) {
     [gLock unlock];
 }
 
+static NSInteger HVCurrentMode(void);
+static NSString *HVModeName(NSInteger m);
+
 NSString *HVDiagReport(NSDictionary *rewriterStats) {
     HVDiagSetup();
     NSMutableString *r = [NSMutableString new];
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-    [r appendFormat:@"Honest Vinted diagnostics (build %s)\n", HV_BUILD];
+    [r appendFormat:@"Honest Vinted diagnostics (build %s, mode %@)\n", HV_BUILD, HVModeName(HVCurrentMode())];
     [r appendFormat:@"app %@ (%@) · iOS %@ · up %.0fs\n\n", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"],
                     UIDevice.currentDevice.systemVersion, -gStart.timeIntervalSinceNow];
     [gLock lock];
@@ -120,6 +123,29 @@ NSString *HVDiagReport(NSDictionary *rewriterStats) {
     return r;
 }
 
+/// 0 minimal, 1 price only, 2 full (HonestVintedMode), 3 off (HonestVintedDisabled).
+static NSInteger HVCurrentMode(void) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    if ([u boolForKey:@"HonestVintedDisabled"]) return 3;
+    NSInteger m = [u integerForKey:@"HonestVintedMode"];
+    return (m >= 0 && m <= 2) ? m : 0;
+}
+
+static NSString *HVModeName(NSInteger m) {
+    switch (m) {
+        case 1: return @"B · price only";
+        case 2: return @"C · full";
+        case 3: return @"off";
+        default: return @"A · minimal";
+    }
+}
+
+static void HVSetMode(NSInteger m) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+    [u setBool:(m == 3) forKey:@"HonestVintedDisabled"];
+    if (m != 3) [u setInteger:m forKey:@"HonestVintedMode"];
+}
+
 static NSString *HVBucketText(NSDictionary *b) {
     NSMutableString *t = [NSMutableString new];
     for (NSString *k in [b.allKeys sortedArrayUsingSelector:@selector(compare:)]) [t appendFormat:@"%@×%@ ", k, b[k]];
@@ -139,7 +165,7 @@ static NSString *HVDiagSummary(NSDictionary *st) {
     NSString *lastHandled = gHandled.lastObject;
     [gLock unlock];
     return [NSString stringWithFormat:
-        @"build %s\n"
+        @"build %s · mode %@\n"
          "intercepted %@ · json %@ · handled %lu\n"
          "listings %@ · with pricing %@\n"
          "postage in feed %@ · from lookup/cache %@\n"
@@ -149,7 +175,7 @@ static NSString *HVDiagSummary(NSDictionary *st) {
          "app pricing calls: postage %@ / none %@\n"
          "lookup errors: %@\n"
          "last: %@",
-        HV_BUILD,
+        HV_BUILD, HVModeName(HVCurrentMode()),
         c[@"requestsIntercepted"] ?: @0, c[@"jsonResponses"] ?: @0, (unsigned long)handledCount,
         st[@"listingsSeen"] ?: @0, st[@"listingsWithPricing"] ?: @0,
         st[@"listingsWithShippingInResponse"] ?: @0, st[@"listingsShippingFromCache"] ?: @0,
@@ -263,6 +289,12 @@ static void HVDismissAlertWindow(void) {
     __weak typeof(self) weakSelf = self;
     [a addAction:[UIAlertAction actionWithTitle:@"Copy full report" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         [weakSelf copyReport];
+        HVDismissAlertWindow();
+    }]];
+    NSInteger next = (HVCurrentMode() + 1) % 4;
+    NSString *switchTitle = [NSString stringWithFormat:@"Switch to mode %@", HVModeName(next)];
+    [a addAction:[UIAlertAction actionWithTitle:switchTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        HVSetMode(next);
         HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Hide badge" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {

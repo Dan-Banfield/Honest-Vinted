@@ -28,8 +28,13 @@
 // search response.
 
 #import "HVRewriter.h"
+#import <objc/runtime.h>
 
-static NSString *const kHVMarkerKey = @"hv_total_applied";
+// Rewritten listings are marked with an associated object, not a JSON key, so the
+// JSON the app decodes keeps exactly the keys the server sent.
+static char kHVMarker;
+static BOOL HVIsMarked(id d) { return objc_getAssociatedObject(d, &kHVMarker) != nil; }
+static void HVMark(id d) { objc_setAssociatedObject(d, &kHVMarker, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 static const NSUInteger kHVMaxDepth = 64;
 static const NSUInteger kHVMaxCacheEntries = 20000;
 
@@ -76,10 +81,13 @@ static id HVGet(id d, NSString *snake) {
     return camel == snake || [camel isEqualToString:snake] ? nil : ((NSDictionary *)d)[camel];
 }
 
-/// Removes both spellings of a key.
+/// Sets a key (either spelling) to null when present. Keys are never deleted:
+/// the app's decoders may require them.
 static void HVRemove(NSMutableDictionary *d, NSString *snake) {
-    [d removeObjectForKey:snake];
-    [d removeObjectForKey:HVCamel(snake)];
+    if (![d isKindOfClass:[NSMutableDictionary class]]) return;
+    for (NSString *k in @[snake, HVCamel(snake)]) {
+        if (d[k] != nil && d[k] != [NSNull null]) d[k] = [NSNull null];
+    }
 }
 
 static NSDecimalNumber *HVDecimal(id v) {
@@ -145,7 +153,7 @@ static void HVZeroFee(id fee) {
     NSMutableDictionary *f = fee;
     HVSetAmount(HVGet(f, @"final_price"), @"0.00");
     HVSetAmount(HVGet(f, @"original_price"), @"0.00");
-    [f removeObjectForKey:@"discount"];
+    HVRemove(f, @"discount");
     HVRemove(f, @"discount_percentage");
     HVRemove(f, @"lowest_price_30_days");
     id options = f[@"options"];
@@ -339,7 +347,7 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
     if (depth > kHVMaxDepth) return;
     if ([node isKindOfClass:[NSDictionary class]]) {
         NSDictionary *d = node;
-        if (HVLooksLikeListing(d) && d[kHVMarkerKey] == nil) {
+        if (HVLooksLikeListing(d) && !HVIsMarked(d)) {
             NSString *itemId = HVString(d[@"id"]);
             NSString *currency = HVListingCurrency(d);
             id pricing = d[@"pricing"];
@@ -430,7 +438,7 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
 
 /// Returns YES if the listing was rewritten.
 - (BOOL)rewriteListing:(NSMutableDictionary *)d {
-    if (d[kHVMarkerKey] != nil) return NO;
+    if (HVIsMarked(d)) return NO;
     [self bump:@"listingsSeen"];
     [self captureSample:d];
 
@@ -484,24 +492,29 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     NSDecimalNumber *total = [itemAndProtection decimalNumberByAdding:shipping];
     NSString *amount = HVFormat(total);
 
-    // 3. Write the total into every price the card can display; zero the
-    //    separate fees so nothing is counted twice.
+    // 3. Write the total into the prices the card can display.
+    HVRewriteMode mode = self.mode;
     HVSetAmount(d[@"price"], amount);
     HVSetAmount(HVGet(d, @"total_item_price"), amount);
-    HVSetAmount(HVGet(d, @"service_fee"), @"0.00");
-    [d removeObjectForKey:@"discount"];
-
-    if ([pricingObj isKindOfClass:[NSMutableDictionary class]]) {
-        NSMutableDictionary *p = pricingObj;
+    NSMutableDictionary *p = [pricingObj isKindOfClass:[NSMutableDictionary class]] ? pricingObj : nil;
+    if (p && mode != HVRewriteModePriceOnly) {
         HVSetAmount(HVGet(p, @"order_price"), amount);
+        HVSetAmount(HVGet(p, @"offer_price"), amount);
         HVSetAmount(HVGet(p, @"original_asking_price"), amount);
         HVSetAmount(HVGet(p, @"total_price"), amount);
-        HVRemove(p, @"offer_price");
-        HVZeroFee(HVGet(p, @"buyer_protection"));
-        HVZeroFee(p[@"shipping"]);
+    }
+    if (mode == HVRewriteModeFull) {
+        // Zero the separate fees so nothing can be counted twice.
+        HVSetAmount(HVGet(d, @"service_fee"), @"0.00");
+        HVRemove(d, @"discount");
+        if (p) {
+            HVRemove(p, @"offer_price");
+            HVZeroFee(HVGet(p, @"buyer_protection"));
+            HVZeroFee(p[@"shipping"]);
+        }
     }
 
-    d[kHVMarkerKey] = @YES;
+    HVMark(d);
     [self bump:@"listingsRewritten"];
     return YES;
 }

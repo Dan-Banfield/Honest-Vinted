@@ -59,6 +59,7 @@ static NSString *Listing(NSString *itemId, NSString *price, NSString *bp, NSStri
 static NSString *Amount(NSDictionary *money) { return money[@"amount"]; }
 
 static void TestCatalogue(void) {
+    [HVRewriter shared].mode = HVRewriteModeFull;
     [[HVRewriter shared] clearShippingCache];
     NSString *options = [NSString stringWithFormat:@"{\"home\":%@,\"point\":%@}", Fee(@"3.99"), Fee(@"2.29")];
     NSString *json = [NSString stringWithFormat:
@@ -73,7 +74,7 @@ static void TestCatalogue(void) {
     CHECK([Amount(item[@"total_item_price"]) isEqualToString:@"8.24"], "total_item_price = %s",
           Amount(item[@"total_item_price"]).UTF8String);
     CHECK([Amount(item[@"service_fee"]) isEqualToString:@"0.00"], "service_fee zeroed");
-    CHECK(item[@"discount"] == nil, "discount removed");
+    CHECK(item[@"discount"] == [NSNull null], "discount nulled, key kept");
     NSDictionary *pricing = item[@"pricing"];
     CHECK([Amount(pricing[@"order_price"]) isEqualToString:@"8.24"], "pricing.order_price");
     CHECK([Amount(pricing[@"total_price"]) isEqualToString:@"8.24"], "pricing.total_price");
@@ -81,7 +82,8 @@ static void TestCatalogue(void) {
     CHECK([Amount(pricing[@"buyer_protection"][@"final_price"]) isEqualToString:@"0.00"], "bp zeroed");
     CHECK([Amount(pricing[@"shipping"][@"final_price"]) isEqualToString:@"0.00"], "shipping zeroed");
     CHECK([Amount(pricing[@"shipping"][@"options"][@"point"][@"final_price"]) isEqualToString:@"0.00"], "option zeroed");
-    CHECK(pricing[@"shipping"][@"discount"] == nil, "shipping discount removed");
+    CHECK(pricing[@"shipping"][@"discount"] == [NSNull null], "shipping discount nulled");
+    CHECK(item[@"hv_total_applied"] == nil, "no marker key added");
     CHECK([Amount(pricing[@"seller_order_price"]) isEqualToString:@"5.00"], "seller fields untouched");
     CHECK([item[@"item_box"][@"first_line"] isEqualToString:@"Nike"], "item box untouched");
     CHECK([root[@"pagination"][@"total_pages"] intValue] == 9, "non-item data preserved");
@@ -95,7 +97,7 @@ static void TestOfferPriceUsedWhenLower(void) {
     NSDictionary *item = RoundTrip(json, NULL)[@"items"][0];
     // 4.00 + 0.90 + 2.00
     CHECK([Amount(item[@"price"]) isEqualToString:@"6.9"], "offer price total = %s", Amount(item[@"price"]).UTF8String);
-    CHECK(item[@"pricing"][@"offer_price"] == nil, "offer_price removed");
+    CHECK(item[@"pricing"][@"offer_price"] == [NSNull null], "offer_price nulled");
 }
 
 static void TestHomepageVertical(void) {
@@ -238,7 +240,7 @@ static void TestCamelCaseHomepage(void) {
     CHECK([Amount(e[@"pricing"][@"shipping"][@"finalPrice"]) isEqualToString:@"0.00"], "camelCase shipping zeroed");
     CHECK([Amount(e[@"pricing"][@"shipping"][@"options"][@"pickup"][@"finalPrice"]) isEqualToString:@"0.00"],
           "camelCase option zeroed");
-    CHECK(e[@"pricing"][@"shipping"][@"discountPercentage"] == nil, "camelCase discountPercentage removed");
+    CHECK(e[@"pricing"][@"shipping"][@"discountPercentage"] == [NSNull null], "camelCase discountPercentage nulled");
     CHECK(e[@"total_item_price"] == nil && e[@"service_fee"] == nil, "no snake_case keys added");
 }
 
@@ -273,6 +275,30 @@ static void TestSkeleton(void) {
     CHECK(cut.length <= 21, "skeleton is capped (%lu)", (unsigned long)cut.length);
 }
 
+static void TestModes(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    NSString *json = [NSString stringWithFormat:@"{\"items\":[%@]}",
+                      Listing(@"1001", @"5.00", @"0.95", @"1.75", @"{}", nil)];
+    rw.mode = HVRewriteModeMinimal;
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    NSArray *keysBefore = [[root[@"items"][0] allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    CHECK([rw rewriteJSONObject:root] == 1, "minimal rewrites");
+    NSDictionary *it = root[@"items"][0];
+    CHECK([[[it allKeys] sortedArrayUsingSelector:@selector(compare:)] isEqualToArray:keysBefore], "minimal keeps keys");
+    CHECK([Amount(it[@"price"]) isEqualToString:@"7.7"], "minimal price = %s", Amount(it[@"price"]).UTF8String);
+    CHECK([Amount(it[@"pricing"][@"order_price"]) isEqualToString:@"7.7"], "minimal order_price");
+    CHECK([Amount(it[@"pricing"][@"buyer_protection"][@"final_price"]) isEqualToString:@"0.95"], "minimal keeps fees");
+
+    rw.mode = HVRewriteModePriceOnly;
+    root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "price-only rewrites");
+    it = root[@"items"][0];
+    CHECK([Amount(it[@"price"]) isEqualToString:@"7.7"], "price-only price");
+    CHECK([Amount(it[@"pricing"][@"order_price"]) isEqualToString:@"5.00"], "price-only leaves pricing");
+    rw.mode = HVRewriteModeMinimal;
+}
+
 int main(void) {
     @autoreleasepool {
         TestCatalogue();
@@ -286,6 +312,7 @@ int main(void) {
         TestCamelCaseHomepage();
         TestPricingOnlyListingAndOrderValue();
         TestSkeleton();
+        TestModes();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;
