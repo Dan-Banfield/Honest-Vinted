@@ -126,6 +126,11 @@ static NSError *HVNotAuthenticatedError(void) {
 
 #pragma mark - Hooks
 
+// CloudKit throws from inside a dispatch_once. Once that has happened the
+// once-token is left mid-flight, so calling the original again would hang:
+// after the first failure always hand out the stub.
+static volatile BOOL gHVCloudKitFailed = NO;
+
 static void HVHookCKFactory(Class cls, SEL sel, BOOL takesArgument) {
     Method m = class_getClassMethod(cls, sel);
     if (!m) return;
@@ -133,20 +138,22 @@ static void HVHookCKFactory(Class cls, SEL sel, BOOL takesArgument) {
     IMP repl;
     if (takesArgument) {
         repl = imp_implementationWithBlock(^id(id cls, id identifier) {
-            if (!HVHasCloudKitEntitlements()) return [HVStubCKContainer shared];
+            if (gHVCloudKitFailed || !HVHasCloudKitEntitlements()) return [HVStubCKContainer shared];
             @try {
                 return ((id (*)(id, SEL, id))orig)(cls, sel, identifier);
             } @catch (NSException *e) {
+                gHVCloudKitFailed = YES;
                 os_log_error(HVFixLog(), "CloudKit raised %{public}@ — using stub", e.reason);
                 return [HVStubCKContainer shared];
             }
         });
     } else {
         repl = imp_implementationWithBlock(^id(id cls) {
-            if (!HVHasCloudKitEntitlements()) return [HVStubCKContainer shared];
+            if (gHVCloudKitFailed || !HVHasCloudKitEntitlements()) return [HVStubCKContainer shared];
             @try {
                 return ((id (*)(id, SEL))orig)(cls, sel);
             } @catch (NSException *e) {
+                gHVCloudKitFailed = YES;
                 os_log_error(HVFixLog(), "CloudKit raised %{public}@ — using stub", e.reason);
                 return [HVStubCKContainer shared];
             }
