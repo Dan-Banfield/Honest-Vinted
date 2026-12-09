@@ -33,7 +33,7 @@ This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
 * The feed card (`ItemBoxPriceDisplayConfiguration`) draws its price labels from the item's `price`, `discount`, `total_item_price` and `service_fee` fields.
 * The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` or `pricing`, plus `item_box` or `content_source`; snake_case or camelCase keys), it:
   * works out `item + buyer protection + min(postage options)`
-  * writes that total into the card's prices. It only changes amounts and never adds or removes JSON keys. How much it changes depends on the mode, which you can switch from the diagnostics alert (tap the badge):
+  * writes that total into the card's prices. It only changes amounts and never adds or removes JSON keys. How much it changes depends on the mode, which you can switch from the diagnostics alert in the debug build (tap the badge):
     * **A · minimal** (default): `price`, `total_item_price` and `pricing.order_price`/`offer_price`/`total_price`/`original_asking_price`
     * **B · price only**: just `price` and `total_item_price`
     * **C · full**: A, plus zeroed `service_fee`, buyer-protection and postage fees, and nulled discounts
@@ -48,6 +48,7 @@ GitHub Actions (`.github/workflows/build.yml`) runs on every push:
 1. `make test`: logic tests for the rewriter on the macOS runner, using fixtures shaped like the real responses
 2. `make dylib`: an arm64 iOS dylib (min iOS 15), ad-hoc signed
 3. Uploads `HonestVinted.dylib` as the **HonestVinted-dylib** artifact. Pushing a `v*` tag also attaches it to a GitHub release.
+4. Uploads `HonestVinted-debug.dylib` (**HonestVinted-debug-dylib**): the same build plus an on-screen "HV" badge. Tap it for diagnostics and the rewrite-mode switch; long-press to copy the full report. The normal build has no badge.
 
 To build locally on a Mac with Xcode: `make test && make dylib`. The output is `build/HonestVinted.dylib`.
 
@@ -63,6 +64,12 @@ To turn it off without reinstalling, set the `HonestVintedDisabled` user default
 A re-signed Vinted IPA crashes the moment it opens, even without this tweak. At launch the app calls `CKContainer.default().fetchUserRecordID(...)` (in `DeviceIdentifierProvider`, to fill the `X-ICloud-Identifier` header). A sideloaded build has no iCloud/CloudKit entitlement, so CloudKit raises `CKException` and the app dies.
 
 The dylib now guards `+[CKContainer defaultContainer]` and `+containerWithIdentifier:`. If the binary isn't signed with the CloudKit entitlements (or CloudKit throws anyway), the app gets a stub container that answers "no iCloud account", and Vinted just sends no iCloud identifier. This part is always on, even with `HonestVintedDisabled`.
+
+## Sideload sign-out fix
+
+A re-signed Vinted signs you out every time it launches. The app keeps its login tokens in the keychain under the access group `4Y2CNF6C99.com.vinted.keychain-group`, which belongs to Vinted's team. A re-signed app belongs to a different team, so iOS rejects every keychain call that names that group, and the tokens are never saved.
+
+Inside the app's own binaries, the dylib redirects `SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate` and `SecItemDelete` (by rebinding their symbol pointers; system libraries are untouched). Any access group the app isn't entitled to is swapped for the first `keychain-access-groups` entry it is signed with, or dropped so iOS uses the app's default group. You have to sign in once after installing; after that, the login is kept. This is always on; set `HonestVintedNoKeychainFix` to turn it off.
 
 ## Caveats
 
