@@ -1,0 +1,194 @@
+// RewriterTests.m — host-side (macOS) tests for HVRewriter.
+// Fixtures follow the JSON shapes of the Swift models in Vinted 26.48.0.
+
+#import <Foundation/Foundation.h>
+#import "../src/HVRewriter.h"
+
+static int gFailures = 0;
+static int gChecks = 0;
+
+#define CHECK(cond, ...) do { gChecks++; if (!(cond)) { gFailures++; \
+    fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
+
+static id Parse(NSString *json) {
+    NSError *e = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding]
+                                             options:NSJSONReadingMutableContainers error:&e];
+    if (!obj) { fprintf(stderr, "bad fixture JSON: %s\n", e.description.UTF8String); exit(2); }
+    return obj;
+}
+
+static id RoundTrip(NSString *json, BOOL *changed) {
+    NSData *in = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *out = [[HVRewriter shared] rewriteJSONData:in];
+    if (changed) *changed = out != nil;
+    return [NSJSONSerialization JSONObjectWithData:out ?: in options:0 error:nil];
+}
+
+static NSString *Money(NSString *amount) {
+    return [NSString stringWithFormat:@"{\"amount\":\"%@\",\"currency_code\":\"GBP\"}", amount];
+}
+
+static NSString *Fee(NSString *final) {
+    return [NSString stringWithFormat:
+        @"{\"final_price\":%@,\"original_price\":%@,\"additional_info\":{\"is_free\":false},"
+         "\"pricing_rule\":{\"id\":\"r\"}}", Money(final), Money(final)];
+}
+
+/// A catalogue / homepage listing with full pricing.
+static NSString *Listing(NSString *itemId, NSString *price, NSString *bp, NSString *shipDefault,
+                         NSString *optionsJSON, NSString *extraPricing) {
+    NSString *shipping = [NSString stringWithFormat:
+        @"{\"final_price\":%@,\"original_price\":%@,\"discount\":%@,"
+         "\"additional_info\":{\"is_free\":false,\"multiple_shipping_options_available\":true},"
+         "\"pricing_rule\":{\"id\":\"s\"},\"exchange_markup_rate\":\"0\",\"exchange_rate_with_markup\":\"1\","
+         "\"seller_final_price\":%@,\"seller_original_price\":%@,\"options\":%@}",
+        Money(shipDefault), Money(shipDefault), Money(@"0.50"), Money(shipDefault), Money(shipDefault), optionsJSON];
+    return [NSString stringWithFormat:
+        @"{\"id\":%@,\"title\":\"Nike hoodie\",\"price\":%@,\"service_fee\":%@,\"total_item_price\":%@,"
+         "\"discount\":%@,\"content_source\":\"search\",\"url\":\"u\",\"promoted\":false,"
+         "\"item_box\":{\"first_line\":\"Nike\",\"second_line\":\"M\",\"accessibility_label\":\"x\",\"item_id\":%@},"
+         "\"pricing\":{\"buyer_protection\":%@,\"shipping\":%@,\"total_price\":%@,\"order_price\":%@,"
+         "\"seller_order_price\":%@,\"original_asking_price\":%@,\"seller_original_asking_price\":%@,"
+         "\"missing_data\":false,\"exchange_markup_rate\":\"0\",\"exchange_rate_with_markup\":\"1\"%@}}",
+        itemId, Money(price), Money(bp), Money(@"999"), Money(@"1.00"), itemId,
+        Fee(bp), shipping, Money(@"999"), Money(price), Money(price), Money(price), Money(price),
+        extraPricing ?: @""];
+}
+
+static NSString *Amount(NSDictionary *money) { return money[@"amount"]; }
+
+static void TestCatalogue(void) {
+    [[HVRewriter shared] clearShippingCache];
+    NSString *options = [NSString stringWithFormat:@"{\"home\":%@,\"point\":%@}", Fee(@"3.99"), Fee(@"2.29")];
+    NSString *json = [NSString stringWithFormat:
+        @"{\"items\":[%@],\"pagination\":{\"current_page\":1,\"total_pages\":9},\"search_tracking_params\":{}}",
+        Listing(@"101", @"5.00", @"0.95", @"2.89", options, nil)];
+    BOOL changed = NO;
+    NSDictionary *root = RoundTrip(json, &changed);
+    NSDictionary *item = root[@"items"][0];
+    CHECK(changed, "catalogue response should be rewritten");
+    // 5.00 + 0.95 + min(2.89, 3.99, 2.29) = 8.24
+    CHECK([Amount(item[@"price"]) isEqualToString:@"8.24"], "price = %s", Amount(item[@"price"]).UTF8String);
+    CHECK([Amount(item[@"total_item_price"]) isEqualToString:@"8.24"], "total_item_price = %s",
+          Amount(item[@"total_item_price"]).UTF8String);
+    CHECK([Amount(item[@"service_fee"]) isEqualToString:@"0.00"], "service_fee zeroed");
+    CHECK(item[@"discount"] == nil, "discount removed");
+    NSDictionary *pricing = item[@"pricing"];
+    CHECK([Amount(pricing[@"order_price"]) isEqualToString:@"8.24"], "pricing.order_price");
+    CHECK([Amount(pricing[@"total_price"]) isEqualToString:@"8.24"], "pricing.total_price");
+    CHECK([Amount(pricing[@"original_asking_price"]) isEqualToString:@"8.24"], "pricing.original_asking_price");
+    CHECK([Amount(pricing[@"buyer_protection"][@"final_price"]) isEqualToString:@"0.00"], "bp zeroed");
+    CHECK([Amount(pricing[@"shipping"][@"final_price"]) isEqualToString:@"0.00"], "shipping zeroed");
+    CHECK([Amount(pricing[@"shipping"][@"options"][@"point"][@"final_price"]) isEqualToString:@"0.00"], "option zeroed");
+    CHECK(pricing[@"shipping"][@"discount"] == nil, "shipping discount removed");
+    CHECK([Amount(pricing[@"seller_order_price"]) isEqualToString:@"5.00"], "seller fields untouched");
+    CHECK([item[@"item_box"][@"first_line"] isEqualToString:@"Nike"], "item box untouched");
+    CHECK([root[@"pagination"][@"total_pages"] intValue] == 9, "non-item data preserved");
+}
+
+static void TestOfferPriceUsedWhenLower(void) {
+    [[HVRewriter shared] clearShippingCache];
+    NSString *extra = [NSString stringWithFormat:@",\"offer_price\":%@", Money(@"4.00")];
+    NSString *json = [NSString stringWithFormat:@"{\"items\":[%@]}",
+                      Listing(@"102", @"5.00", @"0.90", @"2.00", @"{}", extra)];
+    NSDictionary *item = RoundTrip(json, NULL)[@"items"][0];
+    // 4.00 + 0.90 + 2.00
+    CHECK([Amount(item[@"price"]) isEqualToString:@"6.9"], "offer price total = %s", Amount(item[@"price"]).UTF8String);
+    CHECK(item[@"pricing"][@"offer_price"] == nil, "offer_price removed");
+}
+
+static void TestHomepageVertical(void) {
+    [[HVRewriter shared] clearShippingCache];
+    NSString *a = Listing(@"\"201\"", @"12.00", @"1.30", @"3.19", @"{}", nil);
+    NSString *b = Listing(@"\"202\"", @"1.00", @"0.75", @"2.39", @"{\"point\":{\"final_price\":{\"amount\":\"1.99\",\"currency_code\":\"GBP\"}}}", nil);
+    NSString *json = [NSString stringWithFormat:
+        @"{\"blocks\":[{\"type\":\"header\",\"entity\":{\"title\":\"Hi\"}},"
+         "{\"type\":\"item\",\"entity\":%@},"
+         "{\"type\":\"item_box\",\"entity\":{\"id\":\"x\",\"name\":\"n\",\"title\":\"t\",\"items\":[%@]}}],"
+         "\"load_more_button\":false,\"pagination\":{},\"code\":0}", a, b];
+    BOOL changed = NO;
+    NSDictionary *root = RoundTrip(json, &changed);
+    CHECK(changed, "homepage rewritten");
+    NSDictionary *ia = root[@"blocks"][1][@"entity"];
+    NSDictionary *ib = root[@"blocks"][2][@"entity"][@"items"][0];
+    CHECK([Amount(ia[@"price"]) isEqualToString:@"16.49"], "homepage item a = %s", Amount(ia[@"price"]).UTF8String);
+    CHECK([Amount(ib[@"price"]) isEqualToString:@"3.74"], "homepage item b = %s", Amount(ib[@"price"]).UTF8String);
+    CHECK([root[@"blocks"][0][@"entity"][@"title"] isEqualToString:@"Hi"], "header untouched");
+}
+
+static void TestCacheForListsWithoutShipping(void) {
+    [[HVRewriter shared] clearShippingCache];
+    // Seen in the feed first ...
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}",
+               Listing(@"301", @"10.00", @"1.20", @"2.50", @"{}", nil)], NULL);
+    // ... then in favourites (no pricing block, only legacy fields).
+    NSString *fav = [NSString stringWithFormat:
+        @"{\"items\":[{\"id\":301,\"title\":\"t\",\"price\":%@,\"service_fee\":%@,\"total_item_price\":%@,"
+         "\"item_box\":{\"first_line\":\"a\"}},"
+         "{\"id\":302,\"title\":\"never seen\",\"price\":%@,\"service_fee\":%@,\"total_item_price\":%@,"
+         "\"item_box\":{\"first_line\":\"b\"}}]}",
+        Money(@"10.00"), Money(@"1.20"), Money(@"11.20"), Money(@"7.00"), Money(@"1.05"), Money(@"8.05")];
+    NSDictionary *root = RoundTrip(fav, NULL);
+    NSDictionary *seen = root[@"items"][0];
+    NSDictionary *unseen = root[@"items"][1];
+    CHECK([Amount(seen[@"price"]) isEqualToString:@"13.7"], "cached postage applied = %s", Amount(seen[@"price"]).UTF8String);
+    CHECK([Amount(unseen[@"price"]) isEqualToString:@"7.00"], "unknown postage leaves card alone");
+    CHECK([Amount(unseen[@"total_item_price"]) isEqualToString:@"8.05"], "unknown postage leaves total alone");
+}
+
+static void TestItemDetailsUntouched(void) {
+    [[HVRewriter shared] clearShippingCache];
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}",
+               Listing(@"401", @"10.00", @"1.20", @"2.50", @"{}", nil)], NULL);
+    // Item details DTO: no item_box / content_source -> must never change, even if cached.
+    NSString *details = [NSString stringWithFormat:
+        @"{\"item\":{\"id\":\"401\",\"title\":\"t\",\"description\":\"d\",\"price\":%@,\"service_fee\":%@,"
+         "\"total_item_price\":%@,\"can_buy\":true}}", Money(@"10.00"), Money(@"1.20"), Money(@"11.20")];
+    BOOL changed = YES;
+    RoundTrip(details, &changed);
+    CHECK(!changed, "item details must not be rewritten");
+}
+
+static void TestMissingDataAndCurrency(void) {
+    [[HVRewriter shared] clearShippingCache];
+    NSString *missing = [Listing(@"501", @"5.00", @"0.95", @"2.89", @"{}", nil)
+        stringByReplacingOccurrencesOfString:@"\"missing_data\":false" withString:@"\"missing_data\":true"];
+    BOOL changed = YES;
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}", missing], &changed);
+    CHECK(!changed, "missing_data pricing is not trusted");
+
+    NSString *eur = [Listing(@"502", @"5.00", @"0.95", @"2.89", @"{}", nil)
+        stringByReplacingOccurrencesOfString:@"\"amount\":\"2.89\",\"currency_code\":\"GBP\""
+                                  withString:@"\"amount\":\"2.89\",\"currency_code\":\"EUR\""];
+    changed = YES;
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}", eur], &changed);
+    CHECK(!changed, "postage in a different currency is not added");
+}
+
+static void TestIdempotentAndNonJSON(void) {
+    [[HVRewriter shared] clearShippingCache];
+    NSMutableDictionary *root = Parse([NSString stringWithFormat:@"{\"items\":[%@]}",
+                                       Listing(@"601", @"5.00", @"1.00", @"2.00", @"{}", nil)]);
+    CHECK([[HVRewriter shared] rewriteJSONObject:root] == 1, "first pass rewrites");
+    CHECK([[HVRewriter shared] rewriteJSONObject:root] == 0, "second pass is a no-op");
+    CHECK([Amount(root[@"items"][0][@"price"]) isEqualToString:@"8"], "total stays 8");
+
+    CHECK([[HVRewriter shared] rewriteJSONData:[@"<html>" dataUsingEncoding:NSUTF8StringEncoding]] == nil, "html ignored");
+    CHECK([[HVRewriter shared] rewriteJSONData:[@"{\"ok\":true}" dataUsingEncoding:NSUTF8StringEncoding]] == nil,
+          "unrelated JSON returns nil");
+}
+
+int main(void) {
+    @autoreleasepool {
+        TestCatalogue();
+        TestOfferPriceUsedWhenLower();
+        TestHomepageVertical();
+        TestCacheForListsWithoutShipping();
+        TestItemDetailsUntouched();
+        TestMissingDataAndCurrency();
+        TestIdempotentAndNonJSON();
+        printf("%d checks, %d failures\n", gChecks, gFailures);
+    }
+    return gFailures ? 1 : 0;
+}
