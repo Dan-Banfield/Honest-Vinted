@@ -19,6 +19,9 @@ void HVDiagSetSample(NSString *key, NSString *value);
 /// Path plus query *names* only (values dropped).
 NSString *HVDiagSafePath(NSURL *url);
 
+/// Appends a line to a small log kept across launches (debug build only).
+void HVDiagPersistLine(NSString *line);
+
 NSString *HVDiagReport(NSDictionary *_Nullable rewriterStats);
 void HVDiagInstallOverlay(NSDictionary *_Nullable (^statsProvider)(void));
 

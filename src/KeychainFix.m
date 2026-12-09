@@ -83,45 +83,92 @@ static CFDictionaryRef HVCopyFixedQuery(CFDictionaryRef dict) {
     return copy;
 }
 
-static void HVNoteStatus(NSString *op, OSStatus status) {
-    if (status == errSecSuccess || status == errSecItemNotFound) return;
-    HVDiagCount(@"keychainErrors", [NSString stringWithFormat:@"%@ %d", op, (int)status]);
+static NSString *HVStr(CFDictionaryRef d, CFStringRef key) {
+    CFTypeRef v = d ? CFDictionaryGetValue(d, key) : NULL;
+    if (!v) return @"-";
+    if (CFGetTypeID(v) == CFStringGetTypeID()) return (__bridge NSString *)v;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) return CFBooleanGetValue(v) ? @"yes" : @"no";
+    return @"?";
+}
+
+/// One line per keychain call for the debug report, kept across launches.
+/// Item class, service and access group only: never accounts or data.
+static void HVKCLog(NSString *op, CFDictionaryRef original, CFDictionaryRef used, OSStatus status, int attempt) {
+    NSString *line = [NSString stringWithFormat:@"%@ %d class=%@ svc=%@ group=%@%@ sync=%@%@", op, (int)status,
+                      HVStr(original, kSecClass), HVStr(original, kSecAttrService), HVStr(original, kSecAttrAccessGroup),
+                      used && used != original ? [@"→" stringByAppendingString:HVStr(used, kSecAttrAccessGroup)] : @"",
+                      HVStr(original, kSecAttrSynchronizable), attempt ? [NSString stringWithFormat:@" retry%d", attempt] : @""];
+    HVDiagPersistLine(line);
+    if (status != errSecSuccess && status != errSecItemNotFound) {
+        HVDiagCount(@"keychainErrors", [NSString stringWithFormat:@"%@ %d", op, (int)status]);
+    }
+}
+
+static CFDictionaryRef HVCopyWithout(CFDictionaryRef d, CFStringRef key) {
+    if (!d || !CFDictionaryContainsKey(d, key)) return NULL;
+    CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, d);
+    CFDictionaryRemoveValue(m, key);
+    return m;
+}
+
+typedef OSStatus (^HVKCCall)(CFDictionaryRef query, CFDictionaryRef attrs);
+
+/// Runs a SecItem call with a usable access group. If iOS still answers
+/// errSecMissingEntitlement (-34018), retries without the group (the app's
+/// default group), then also without kSecAttrSynchronizable.
+static OSStatus HVKCRun(NSString *op, CFDictionaryRef query, CFDictionaryRef attrs, HVKCCall call) {
+    CFDictionaryRef q = HVCopyFixedQuery(query);
+    CFDictionaryRef a = HVCopyFixedQuery(attrs);
+    OSStatus s = call(q ?: query, a ?: attrs);
+    HVKCLog(op, query, q ?: query, s, 0);
+    for (int attempt = 1; s == errSecMissingEntitlement && attempt <= 2; attempt++) {
+        CFStringRef key = attempt == 1 ? kSecAttrAccessGroup : kSecAttrSynchronizable;
+        CFDictionaryRef base = q ?: query;
+        CFDictionaryRef q2 = HVCopyWithout(base, key);
+        CFDictionaryRef a2 = HVCopyWithout(a ?: attrs, kSecAttrAccessGroup);
+        if (attempt == 2) {   // keep the group removed too
+            CFDictionaryRef q3 = q2 ? HVCopyWithout(q2, kSecAttrAccessGroup) : HVCopyWithout(base, kSecAttrAccessGroup);
+            if (q3) { if (q2) CFRelease(q2); q2 = q3; }
+        }
+        if (!q2 && !a2) continue;
+        s = call(q2 ?: base, a2 ?: (a ?: attrs));
+        HVKCLog(op, query, q2 ?: base, s, attempt);
+        if (s != errSecMissingEntitlement) {
+            if (q) CFRelease(q);
+            q = q2; q2 = NULL;
+        }
+        if (q2) CFRelease(q2);
+        if (a2) CFRelease(a2);
+    }
+    if (q) CFRelease(q);
+    if (a) CFRelease(a);
+    return s;
 }
 
 #pragma mark - Wrappers
 
 static OSStatus hv_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
-    CFDictionaryRef fixed = HVCopyFixedQuery(attributes);
-    OSStatus s = orig_SecItemAdd(fixed ?: attributes, result);
-    if (fixed) CFRelease(fixed);
-    HVNoteStatus(@"add", s);
-    return s;
+    return HVKCRun(@"add", attributes, NULL, ^OSStatus(CFDictionaryRef q, CFDictionaryRef a) {
+        return orig_SecItemAdd(q, result);
+    });
 }
 
 static OSStatus hv_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-    CFDictionaryRef fixed = HVCopyFixedQuery(query);
-    OSStatus s = orig_SecItemCopyMatching(fixed ?: query, result);
-    if (fixed) CFRelease(fixed);
-    HVNoteStatus(@"copy", s);
-    return s;
+    return HVKCRun(@"copy", query, NULL, ^OSStatus(CFDictionaryRef q, CFDictionaryRef a) {
+        return orig_SecItemCopyMatching(q, result);
+    });
 }
 
 static OSStatus hv_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUpdate) {
-    CFDictionaryRef fixedQuery = HVCopyFixedQuery(query);
-    CFDictionaryRef fixedAttrs = HVCopyFixedQuery(attributesToUpdate);
-    OSStatus s = orig_SecItemUpdate(fixedQuery ?: query, fixedAttrs ?: attributesToUpdate);
-    if (fixedQuery) CFRelease(fixedQuery);
-    if (fixedAttrs) CFRelease(fixedAttrs);
-    HVNoteStatus(@"update", s);
-    return s;
+    return HVKCRun(@"update", query, attributesToUpdate, ^OSStatus(CFDictionaryRef q, CFDictionaryRef a) {
+        return orig_SecItemUpdate(q, a);
+    });
 }
 
 static OSStatus hv_SecItemDelete(CFDictionaryRef query) {
-    CFDictionaryRef fixed = HVCopyFixedQuery(query);
-    OSStatus s = orig_SecItemDelete(fixed ?: query);
-    if (fixed) CFRelease(fixed);
-    HVNoteStatus(@"delete", s);
-    return s;
+    return HVKCRun(@"delete", query, NULL, ^OSStatus(CFDictionaryRef q, CFDictionaryRef a) {
+        return orig_SecItemDelete(q);
+    });
 }
 
 #pragma mark - Symbol pointer rebinding
