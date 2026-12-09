@@ -30,7 +30,7 @@ This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
   * `buyer_protection.final_price`
   * `shipping.final_price`, plus `shipping.options{…}.final_price` for each delivery option (home, pick-up point, …)
 * The feed card (`ItemBoxPriceDisplayConfiguration`) draws its price labels from the item's `price`, `discount`, `total_item_price` and `service_fee` fields.
-* The dylib adds an `NSURLProtocol` to every `URLSession` the app creates. That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` plus `item_box` or `content_source`), it:
+* The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` plus `item_box` or `content_source`), it:
   * works out `item + buyer protection + min(postage options)`
   * writes that total into `price`, `total_item_price` and `pricing.order_price`/`total_price`/`original_asking_price`
   * zeroes `service_fee`, the buyer-protection fee and the postage fees, and removes `discount`, so the app can't add them on top a second time
@@ -53,6 +53,12 @@ To build locally on a Mac with Xcode: `make test && make dylib`. The output is `
 2. Inject it into the decrypted Vinted IPA with Sideloadly ("Advanced options → Inject dylibs"), Feather, eSign or TrollFools, then install.
 
 To turn it off without reinstalling, set the `HonestVintedDisabled` user default to `YES` in the app's domain (`lt.manodrabuziai.fr`).
+
+## Sideload crash fix
+
+A re-signed Vinted IPA crashes the moment it opens, even without this tweak. At launch the app calls `CKContainer.default().fetchUserRecordID(...)` (in `DeviceIdentifierProvider`, to fill the `X-ICloud-Identifier` header). A sideloaded build has no iCloud/CloudKit entitlement, so CloudKit raises `CKException` and the app dies.
+
+The dylib now guards `+[CKContainer defaultContainer]` and `+containerWithIdentifier:`. If the binary isn't signed with the CloudKit entitlements (or CloudKit throws anyway), the app gets a stub container that answers "no iCloud account", and Vinted just sends no iCloud identifier. This part is always on, even with `HonestVintedDisabled`.
 
 ## Caveats
 
