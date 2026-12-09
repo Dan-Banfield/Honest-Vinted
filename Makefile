@@ -19,7 +19,7 @@ $(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
 	$(IOS_CC) -arch arm64 -isysroot "$(IOS_SDK)" -miphoneos-version-min=$(MIN_IOS) \
 		-fobjc-arc -O2 $(WARN) -dynamiclib -DHV_BUILD='"$(BUILD_TAG)"' \
 		-install_name @rpath/$(NAME).dylib \
-		-framework Foundation -framework UIKit \
+		-framework Foundation -framework UIKit -framework CoreGraphics \
 		-o $@ $(SOURCES)
 	codesign --force --sign - $@
 
