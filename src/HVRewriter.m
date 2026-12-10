@@ -536,6 +536,23 @@ static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
     return n;
 }
 
++ (NSRange)inclRangeInPriceText:(NSString *)text {
+    if (text.length < 6 || text.length > 40 || [text rangeOfString:@"incl"].location == NSNotFound) {
+        return NSMakeRange(NSNotFound, 0);
+    }
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // price part: digits / separators / currency symbols, optionally a 1–3 letter
+        // currency code; then "incl" or "incl."; then only spaces or U+FFFC.
+        re = [NSRegularExpression regularExpressionWithPattern:
+              @"^\\s*(?:[A-Z]{1,3}\\s?)?[^\\p{L}]*\\d[^\\p{L}]*?\\s?(incl\\.?)[\\s\\x{FFFC}]*$"
+                                                       options:0 error:nil];
+    });
+    NSTextCheckingResult *m = [re firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    return m ? [m rangeAtIndex:1] : NSMakeRange(NSNotFound, 0);
+}
+
 - (NSUInteger)relabelInclIn:(id)root {
     return HVRelabelNode(root, NO, 0);
 }

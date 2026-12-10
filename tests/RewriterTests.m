@@ -398,6 +398,23 @@ static void TestRelabel(void) {
           "other languages untouched");
 }
 
+static BOOL Incl(NSString *s) { return [HVRewriter inclRangeInPriceText:s].location != NSNotFound; }
+
+static void TestInclText(void) {
+    NSString *t = @"£7.70 incl.";
+    NSRange r = [HVRewriter inclRangeInPriceText:t];
+    CHECK(r.location != NSNotFound && [[t stringByReplacingCharactersInRange:r withString:@"total"] isEqualToString:@"£7.70 total"],
+          "price label relabelled");
+    CHECK(Incl(@"£286.89 incl."), "bigger price");
+    CHECK(Incl(@"£1,286.89 incl. \uFFFC"), "with info-icon attachment");
+    CHECK(Incl(@"7,70 € incl."), "currency after amount");
+    CHECK(Incl(@"GBP 7.70 incl"), "currency code, no dot");
+    CHECK(!Incl(@"Prices incl. VAT"), "sentences untouched");
+    CHECK(!Incl(@"incl. £0.95 fee"), "incl first untouched");
+    CHECK(!Incl(@"£7.70"), "plain price untouched");
+    CHECK(!Incl(@"£7.70 incl. Buyer Protection fee"), "longer text untouched");
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
@@ -418,6 +435,7 @@ int main(void) {
         TestPromoted();
         TestKeepItemPrice();
         TestRelabel();
+        TestInclText();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

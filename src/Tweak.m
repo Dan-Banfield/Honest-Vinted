@@ -610,6 +610,7 @@ void HVInstallSideloadFixes(void);
 void HVInstallKeychainFix(void);
 void HVInstallAppGroupFix(void);
 void HVInstallMenu(void);
+void HVInstallLabelFix(void);
 
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
@@ -685,6 +686,7 @@ __attribute__((constructor)) static void HVInit(void) {
             HVHookSessionFactories();                           // every other session
             HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });
             HVInstallMenu();                                    // hold the Home tab
+            HVInstallLabelFix();                                // "incl." -> "total"
             os_log(HVLog(), "Honest Vinted loaded — feed prices include buyer protection + cheapest postage");
         } @catch (NSException *e) {
             os_log_error(HVLog(), "Honest Vinted failed to install: %{public}@", e.reason);

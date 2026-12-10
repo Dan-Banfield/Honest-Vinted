@@ -76,6 +76,11 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Placeholders are kept. Returns how many strings changed.
 - (NSUInteger)relabelInclIn:(id)root;
 
+/// For on-screen text shaped like "<price> incl." (e.g. "£7.70 incl.", optionally
+/// followed by spaces or an attachment character for the ⓘ icon): the range of
+/// "incl."/"incl". {NSNotFound, 0} for anything else.
++ (NSRange)inclRangeInPriceText:(NSString *)text;
+
 /// Compact structure of a JSON value (keys, first array element, short values).
 + (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;
 

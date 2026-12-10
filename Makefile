@@ -1,6 +1,6 @@
 NAME        := HonestVinted
 BUILD       := build
-SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m src/HVBlocker.m src/HVMenu.m
+SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m src/HVBlocker.m src/HVMenu.m src/HVLabels.m
 BUILD_TAG   := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 MIN_IOS     := 15.0
 

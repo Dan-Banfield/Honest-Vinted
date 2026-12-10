@@ -23,7 +23,7 @@ A card is only rewritten when the postage price is actually known. If a figure c
 
 ## "total" label
 
-The blue line's "incl." text comes from the translations the app downloads (`localisation-assets.vinted.com/bundles/ios/<lang>.json`, keys `item_box_buyer_protection_fee_includes_title` and its `_pro_` variant). The dylib changes "incl." to "total" in those two strings, keeping the price placeholder. Other languages are left as they are. It also strips caching headers from that download, so a change shows up after the next app restart. Set `HonestVintedKeepInclLabel` (or use the menu) to keep "incl.".
+The blue line's "incl." text comes from the translations the app downloads (`localisation-assets.vinted.com/bundles/ios/<lang>.json`, keys `item_box_buyer_protection_fee_includes_title` and its `_pro_` variant). The app caches those translations and only re-downloads them now and then, so the dylib changes the label on screen. `-[UILabel setText:]` / `-setAttributedText:` are wrapped, and only text that is exactly a price followed by "incl." (e.g. "£7.70 incl.") becomes "£7.70 total". When the download does happen, those two strings are changed too, keeping the price placeholder, and its caching headers are stripped. Other languages are left as they are. Set `HonestVintedKeepInclLabel` (or use the menu) to keep "incl."; it applies as cards redraw.
 
 ## Settings menu
 

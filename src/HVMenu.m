@@ -138,7 +138,7 @@ static NSArray<HVSection *> *HVBuildSections(void) {
                 @"HonestVintedTotalEverywhere", YES, NO),
             HVToggle(@"Say \"total\" instead of \"incl.\"",
                 @"Changes the label after the blue price on each card from \"incl.\" to \"total\".",
-                @"HonestVintedKeepInclLabel", YES, YES),
+                @"HonestVintedKeepInclLabel", YES, NO),
             HVToggle(@"Look up missing postage",
                 @"The feed often leaves postage out. This asks Vinted for it, the same way the app does when you open an "
                  "item. Without it, only listings whose postage is already known are updated.",
