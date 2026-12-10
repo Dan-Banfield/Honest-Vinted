@@ -23,6 +23,11 @@ NSString *HVDiagSafePath(NSURL *url);
 void HVDiagPersistLine(NSString *line);
 
 NSString *HVDiagReport(NSDictionary *_Nullable rewriterStats);
+/// Shows / hides the on-screen badge and remembers the choice.
+void HVDiagSetBadgeVisible(BOOL visible);
+BOOL HVDiagBadgeVisible(void);
+/// The full plain-text report (same as long-pressing the badge).
+NSString *HVDiagCurrentReport(void);
 void HVDiagInstallOverlay(NSDictionary *_Nullable (^statsProvider)(void));
 
 NS_ASSUME_NONNULL_END

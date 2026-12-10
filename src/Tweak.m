@@ -195,6 +195,20 @@ static void HVSaveShippingCacheSoon(void) {
     });
 }
 
+static void HVFallbackSetup(void);
+
+/// Forgets every looked-up postage price (memory and disk). Used by the menu.
+void HVClearPostageCache(void) {
+    HVFallbackSetup();
+    [[HVRewriter shared] clearShippingCache];
+    [gHVFallbackLock lock];
+    [gHVFallbackTried removeAllObjects];
+    gHVFallbackBlockedUntil = nil;
+    gHVFallbackConsecutiveFailures = 0;
+    [gHVFallbackLock unlock];
+    [[NSFileManager defaultManager] removeItemAtURL:HVShippingCacheURL() error:nil];
+}
+
 static void HVFallbackSetup(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -563,6 +577,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 void HVInstallSideloadFixes(void);
 void HVInstallKeychainFix(void);
 void HVInstallAppGroupFix(void);
+void HVInstallMenu(void);
 
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
@@ -637,6 +652,7 @@ __attribute__((constructor)) static void HVInit(void) {
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
             HVHookSessionFactories();                           // every other session
             HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });
+            HVInstallMenu();                                    // hold the Home tab
             os_log(HVLog(), "Honest Vinted loaded — feed prices include buyer protection + cheapest postage");
         } @catch (NSException *e) {
             os_log_error(HVLog(), "Honest Vinted failed to install: %{public}@", e.reason);

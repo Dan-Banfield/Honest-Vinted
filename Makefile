@@ -1,6 +1,6 @@
 NAME        := HonestVinted
 BUILD       := build
-SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m src/HVBlocker.m
+SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m src/HVBlocker.m src/HVMenu.m
 BUILD_TAG   := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 MIN_IOS     := 15.0
 
@@ -20,7 +20,7 @@ dylib-debug: $(BUILD)/$(NAME)-debug.dylib
 IOS_FLAGS = -arch arm64 -isysroot "$(IOS_SDK)" -miphoneos-version-min=$(MIN_IOS) \
 	-fobjc-arc -O2 $(WARN) -dynamiclib -DHV_BUILD='"$(BUILD_TAG)"' \
 	-install_name @rpath/$(NAME).dylib \
-	-framework Foundation -framework UIKit -framework CoreGraphics -framework Security
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework Security -framework CoreText
 
 $(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
 	@mkdir -p $(BUILD)

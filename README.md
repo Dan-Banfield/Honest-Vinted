@@ -21,6 +21,21 @@ No more spotting a "steal" at £3 and finding it costs £6.50 at checkout.
 
 A card is only rewritten when the postage price is actually known. If a figure can't include postage, it's left alone rather than shown as a misleading "total".
 
+## Settings menu
+
+Hold the **Home** tab for about half a second to open the full-screen **Honest Vinted** menu. Every feature has a switch there with an explanation:
+
+* Prices: true checkout price, postage lookups, price-only mode
+* Feed: hide promoted listings
+* Privacy: block ads, block trackers
+* Appearance: Liquid Glass design
+* Sideloading fixes: stay signed in
+* Diagnostics: show the badge (works in the normal build too), copy the report, clear the postage cache
+
+Switches write the same user defaults listed below. Price and feed changes apply on the next feed refresh. Liquid Glass and "Stay signed in" apply after restarting the app.
+
+Vinted's design system (BloomKit) is Swift-only, and creating its views from the dylib risks crashes. So the menu is UIKit styled with Vinted's own V-Inter typeface (from BloomKit.framework) and the app's teal accent, read from its tab bar.
+
 ## How it works
 
 This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
