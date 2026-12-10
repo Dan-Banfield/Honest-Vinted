@@ -25,7 +25,7 @@ A card is only rewritten when the postage price is actually known. If a figure c
 
 Hold the **Home** tab for about half a second to open the full-screen **Honest Vinted** menu. Every feature has a switch there with an explanation:
 
-* Prices: true checkout price, postage lookups, price-only mode
+* Prices: true checkout price, keep original price in grey, postage lookups, price-only mode
 * Feed: hide promoted listings
 * Privacy: block ads, block trackers
 * Appearance: Liquid Glass design
@@ -49,7 +49,7 @@ This is based on the decrypted Vinted 26.48.0 IPA in this repo's releases.
 * The dylib adds an `NSURLProtocol` to every non-background `URLSession` the app creates (hooked at `+[NSURLSession sessionWithConfiguration:…]`). That covers `URLSession.data(for:)`, completion-handler tasks and Ktor/KMP. The protocol only handles GET requests to Vinted API hosts. When a JSON response contains listing cards (objects with `price` or `pricing`, plus `item_box` or `content_source`; snake_case or camelCase keys), it:
   * works out `item + buyer protection + min(postage options)`
   * writes that total into the card's prices. It only changes amounts and never adds or removes JSON keys. How much it changes depends on the mode, which you can switch from the diagnostics alert in the debug build (tap the badge):
-    * **A · minimal** (default): `price`, `total_item_price` and `pricing.order_price`/`offer_price`/`total_price`/`original_asking_price`
+    * **A · minimal** (default): the blue "incl." line (`total_item_price`, `pricing.total_price`) shows the total and the grey line keeps the item price. With `HonestVintedTotalEverywhere` (menu: "Keep original price in grey" off), the total also goes into `price` and `pricing.order_price`/`offer_price`/`original_asking_price`
     * **B · price only**: just `price` and `total_item_price`
     * **C · full**: A, plus zeroed `service_fee`, buyer-protection and postage fees, and nulled discounts
     * **off**: no rewriting

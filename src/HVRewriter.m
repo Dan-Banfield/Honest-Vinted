@@ -297,6 +297,7 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
         _stats = [NSMutableDictionary new];
         _samples = [NSMutableDictionary new];
         _cacheMaxAge = 6 * 3600;
+        _keepItemPrice = YES;
     }
     return self;
 }
@@ -572,14 +573,19 @@ static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
     NSString *amount = HVFormat(total);
 
     // 3. Write the total into the prices the card can display.
+    //    Grey line: price / pricing.order_price. Blue "incl." line: total_item_price /
+    //    pricing.total_price.
     HVRewriteMode mode = self.mode;
-    HVSetAmount(d[@"price"], amount);
+    BOOL keep = self.keepItemPrice;
+    if (!keep) HVSetAmount(d[@"price"], amount);
     HVSetAmount(HVGet(d, @"total_item_price"), amount);
     NSMutableDictionary *p = [pricingObj isKindOfClass:[NSMutableDictionary class]] ? pricingObj : nil;
     if (p && mode != HVRewriteModePriceOnly) {
-        HVSetAmount(HVGet(p, @"order_price"), amount);
-        HVSetAmount(HVGet(p, @"offer_price"), amount);
-        HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+        if (!keep) {
+            HVSetAmount(HVGet(p, @"order_price"), amount);
+            HVSetAmount(HVGet(p, @"offer_price"), amount);
+            HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+        }
         HVSetAmount(HVGet(p, @"total_price"), amount);
     }
     if (mode == HVRewriteModeFull) {

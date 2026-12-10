@@ -132,6 +132,10 @@ static NSArray<HVSection *> *HVBuildSections(void) {
             HVToggle(@"True checkout price",
                 @"Every listing shows what you'd pay right now: item price, buyer protection and the cheapest postage.",
                 @"HonestVintedDisabled", YES, NO),
+            HVToggle(@"Keep original price in grey",
+                @"The grey line keeps the seller's price and the blue \"incl.\" line shows the full checkout total. "
+                 "Turn off to show the total on both lines.",
+                @"HonestVintedTotalEverywhere", YES, NO),
             HVToggle(@"Look up missing postage",
                 @"The feed often leaves postage out. This asks Vinted for it, the same way the app does when you open an "
                  "item. Without it, only listings whose postage is already known are updated.",

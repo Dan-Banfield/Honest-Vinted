@@ -367,8 +367,25 @@ static void TestPromoted(void) {
           "keys, pagination and non-object arrays kept");
 }
 
+static void TestKeepItemPrice(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeMinimal;
+    rw.keepItemPrice = YES;
+    NSString *json = [NSString stringWithFormat:@"{\"items\":[%@]}", Listing(@"1301", @"5.00", @"0.95", @"1.75", @"{}", nil)];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "split rewrites");
+    NSDictionary *it = root[@"items"][0];
+    CHECK([Amount(it[@"price"]) isEqualToString:@"5.00"], "grey line keeps item price");
+    CHECK([Amount(it[@"pricing"][@"order_price"]) isEqualToString:@"5.00"], "order_price kept");
+    CHECK([Amount(it[@"total_item_price"]) isEqualToString:@"7.7"], "blue line = total (%s)", Amount(it[@"total_item_price"]).UTF8String);
+    CHECK([Amount(it[@"pricing"][@"total_price"]) isEqualToString:@"7.7"], "pricing.total_price = total");
+    rw.keepItemPrice = NO;
+}
+
 int main(void) {
     @autoreleasepool {
+        [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
         TestCatalogue();
         TestOfferPriceUsedWhenLower();
         TestHomepageVertical();
@@ -384,6 +401,7 @@ int main(void) {
         TestCachePersistence();
         TestBlocker();
         TestPromoted();
+        TestKeepItemPrice();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

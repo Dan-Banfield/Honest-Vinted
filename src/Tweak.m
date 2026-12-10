@@ -495,6 +495,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         HVRewriter *rw = [HVRewriter shared];
         NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:@"HonestVintedMode"];
         rw.mode = (mode >= HVRewriteModeMinimal && mode <= HVRewriteModeFull) ? (HVRewriteMode)mode : HVRewriteModeMinimal;
+        rw.keepItemPrice = ![[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedTotalEverywhere"];
         id root = [rw mutableJSONFromData:data];
         if (!root) { finish(data, @"unparsable"); return; }
         HVDiagIncrement(@"jsonResponses");

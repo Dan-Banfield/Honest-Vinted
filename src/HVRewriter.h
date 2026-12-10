@@ -24,6 +24,12 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Default HVRewriteModeMinimal.
 @property (atomic, assign) HVRewriteMode mode;
 
+/// YES (default): the card's grey line keeps the original item price (`price`,
+/// `pricing.order_price`/`offer_price`/`original_asking_price`) and only the blue
+/// "incl." line (`total_item_price`, `pricing.total_price`) shows the total.
+/// NO: the total goes into both.
+@property (atomic, assign) BOOL keepItemPrice;
+
 /// How long a looked-up postage price is trusted (default 6 h).
 @property (atomic, assign) NSTimeInterval cacheMaxAge;
 
