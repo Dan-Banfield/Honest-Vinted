@@ -6,7 +6,7 @@
 
 <h1>Honest Vinted</h1>
 
-<p><strong>True checkout prices for the Vinted iOS app.</strong></p>
+<p><strong>True checkout prices, ad and tracker blocking, liquid-glass redesign and much more for the Vinted iOS app.</strong></p>
 
 <p>An injected Objective-C library that updates each listing card in your feed with the item price (or accepted offer), Buyer Protection fee, and cheapest postage option before you tap into it.</p>
 
