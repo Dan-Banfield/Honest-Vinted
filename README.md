@@ -95,6 +95,12 @@ The iCloud crash guard stays active even when price rewriting is turned off. Key
 
 `HVRewriter` and `HVBlocker` link only Foundation, so GitHub Actions builds and runs [tests/RewriterTests.m](tests/RewriterTests.m) directly on `macos-15` (Xcode 16.4) on every push and pull request. On commit `8779efa`, the suite passed with 119 checks and 0 failures across 20 test functions covering catalogue responses, accepted offers, homepage verticals, `camelCase` keys, pricing-only cards, cache persistence and staleness, promoted filtering, host suffix matching, and `incl.` relabelling. Reports built by [src/HVDiagnostics.m](src/HVDiagnostics.m) strip query-string values and omit request headers, cookies, auth tokens, and keychain contents; debug builds (`HV_BADGE=1`) also store up to 250 deduplicated keychain status lines across launches.
 
+## Download dylib
+
+[Download `HonestVinted.dylib` (GitHub Actions artifact)](https://github.com/Dan-Banfield/Honest-Vinted/actions/runs/48595139097/artifacts/16426654294)
+
+Unzip the archive to get `HonestVinted.dylib` (arm64, iOS 15.0+, ad-hoc signed, built from commit `96beb5a`). GitHub requires signing in to download workflow artifacts, and this artifact expires on 10 March 2027. For a newer build, or the `HonestVinted-debug-dylib` build with the floating `HV` pill enabled by default and persistent keychain logs, download from the latest [Build dylib](https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml) run.
+
 ## Quick start
 
 Building locally requires macOS with Xcode and the iPhoneOS SDK installed:
@@ -109,7 +115,7 @@ This writes an ad-hoc signed `arm64` library targeting iOS 15.0+ to `build/Hones
 
 To install on a device:
 
-1. Use your local `build/HonestVinted.dylib`, or download `HonestVinted-dylib` from a [GitHub Actions](https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml) run (grab `HonestVinted-debug-dylib` if you want the floating `HV` pill enabled by default along with persistent keychain logs).
+1. Grab `HonestVinted.dylib` from the download link above (unzipped) or from your local `build/` folder.
 2. Inject the dylib into your own decrypted Vinted IPA using Sideloadly (Advanced options, Inject dylibs), Feather, eSign, or TrollFools, then re-sign and install.
 3. Sign in once after installing so tokens are stored under your app's keychain group.
 
