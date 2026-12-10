@@ -26,7 +26,7 @@
   <img src="docs/media/menu-3.png" width="29%" alt="Honest Vinted settings menu showing Sideloading fixes and Diagnostics controls" />
 </p>
 
-<p><sub>In-app settings screen on iOS 26 (hold the Home tab for 0.6 s to open).</sub></p>
+<p><sub>In-app settings screen on iOS 27.2 (hold the Home tab to open).</sub></p>
 
 </div>
 
@@ -34,7 +34,7 @@
 
 [Download `HonestVinted.dylib` (GitHub Actions artifact)](https://github.com/Dan-Banfield/Honest-Vinted/actions/runs/48595139097/artifacts/16426654294)
 
-Unzip the archive to get `HonestVinted.dylib` (arm64, iOS 15.0+, ad-hoc signed, built from commit `96beb5a`). GitHub requires signing in to download workflow artifacts, and this artifact expires on 10 March 2027. For a newer build, or the `HonestVinted-debug-dylib` build with the floating `HV` pill enabled by default and persistent keychain logs, download from the latest [Build dylib](https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml) run.
+Unzip the archive to get `HonestVinted.dylib` (arm64, iOS 15.0+, ad-hoc signed, built from commit `96beb5a`). GitHub requires signing in to download workflow artifacts, and this artifact expires on 10 March 2027. For a newer build, or the `HonestVinted-debug-dylib` build with diagnostic features, download from the latest [Build dylib](https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml) run.
 
 ## Why I built Honest Vinted
 
@@ -42,9 +42,9 @@ Scrolling through Vinted makes cheap listings look far better than they are at c
 
 Honest Vinted injects directly into the iOS app as a single dynamic library (`HonestVinted.dylib`). Before a feed page reaches the screen, it takes the seller's price (or your accepted offer when lower), adds Buyer Protection and the cheapest postage returned for your account and delivery address, and updates the card in place. When Vinted omits postage from the feed payload, the library fetches it using Vinted's own pricing service and saves the result locally for six hours. If postage cannot be confirmed for an item, that card is left alone so you never see an incomplete figure pretending to be a total.
 
-Re-signing Vinted with a personal Apple ID also triggers two failures that have nothing to do with pricing: the app crashes immediately on launch without iCloud entitlements, and it signs you out on every restart because iOS blocks access to Vinted's original keychain group. Both fixes live inside the same library, with no dependency on Substrate or ElleKit, so it works with Sideloadly, Feather, eSign, TrollFools, or a jailbreak loader. On top of that, I added switches to hide promoted items, block ad and tracking networks, and turn on Vinted's iOS 26 Liquid Glass design.
+Re-signing Vinted with a personal Apple ID also triggers two failures that have nothing to do with pricing. The app crashes immediately on launch without iCloud entitlements, and it signs you out on every restart because iOS blocks access to Vinted's original keychain group. Both fixes live inside the same library, with no dependency on Substrate or ElleKit, so it works with Sideloadly, Feather, eSign, TrollFools, or a jailbreak loader. On top of that, I added switches to hide promoted items, block ad and tracking networks, and turn on Vinted's iOS 26 Liquid Glass design.
 
-## What changes inside the app
+## App tweaks
 
 ### 1. Checkout totals on listing cards
 
