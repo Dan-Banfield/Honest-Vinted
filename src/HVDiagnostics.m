@@ -336,7 +336,7 @@ static void HVDismissAlertWindow(void) {
         HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Hide badge" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        gBadgeWindow.hidden = YES;
+        HVDiagSetBadgeVisible(NO);   // saved, so the menu switch and the next launch agree
         HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {

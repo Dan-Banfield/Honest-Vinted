@@ -101,6 +101,33 @@ static void TestOfferPriceUsedWhenLower(void) {
     CHECK(item[@"pricing"][@"offer_price"] == [NSNull null], "offer_price nulled");
 }
 
+static void TestOfferUsesServerTotal(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // Asking 5.00 (fee 0.90 on that), accepted offer 4.00, server total 4.80 = offer + its own fee.
+    NSString *extra = [NSString stringWithFormat:@",\"offer_price\":%@", Money(@"4.00")];
+    NSString *listing = [Listing(@"103", @"5.00", @"0.90", @"2.00", @"{}", extra)
+        stringByReplacingOccurrencesOfString:@"\"total_price\":{\"amount\":\"999\""
+                                  withString:@"\"total_price\":{\"amount\":\"4.80\""];
+    NSDictionary *item = RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}", listing], NULL)[@"items"][0];
+    // 4.80 + 2.00, not 4.00 + 0.90 + 2.00
+    CHECK([Amount(item[@"total_item_price"]) isEqualToString:@"6.8"], "offer total from server = %s",
+          Amount(item[@"total_item_price"]).UTF8String);
+}
+
+static void TestFullModeKeepsOfferWithKeepItemPrice(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeFull;
+    rw.keepItemPrice = YES;
+    NSString *extra = [NSString stringWithFormat:@",\"offer_price\":%@", Money(@"4.00")];
+    NSDictionary *item = RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}",
+                                    Listing(@"104", @"5.00", @"0.90", @"2.00", @"{}", extra)], NULL)[@"items"][0];
+    CHECK([Amount(item[@"pricing"][@"offer_price"]) isEqualToString:@"4.00"], "grey line keeps the accepted offer");
+    CHECK([Amount(item[@"price"]) isEqualToString:@"5.00"], "price kept");
+    rw.keepItemPrice = NO;
+}
+
 static void TestHomepageVertical(void) {
     [[HVRewriter shared] clearShippingCache];
     NSString *a = Listing(@"\"201\"", @"12.00", @"1.30", @"3.19", @"{}", nil);
@@ -383,21 +410,6 @@ static void TestKeepItemPrice(void) {
     rw.keepItemPrice = NO;
 }
 
-static void TestRelabel(void) {
-    NSMutableDictionary *t = [[HVRewriter shared] mutableJSONFromData:[
-        @"{\"item_box_buyer_protection_fee_includes_title\":\"%{price} incl.\","
-         "\"item_box_buyer_protection_fee_pro_includes_title\":{\"one\":\"%{price} incl.\",\"other\":\"%{price} incl\"},"
-         "\"service_fee_title\":\"incl. fee\",\"nested\":{\"item_box_buyer_protection_fee_includes_title\":\"%{price} inclus\"}}"
-        dataUsingEncoding:NSUTF8StringEncoding]];
-    CHECK([[HVRewriter shared] relabelInclIn:t] == 3, "three labels changed");
-    CHECK([t[@"item_box_buyer_protection_fee_includes_title"] isEqualToString:@"%{price} total"], "label = %s",
-          [t[@"item_box_buyer_protection_fee_includes_title"] UTF8String]);
-    CHECK([t[@"item_box_buyer_protection_fee_pro_includes_title"][@"other"] isEqualToString:@"%{price} total"], "plural form");
-    CHECK([t[@"service_fee_title"] isEqualToString:@"incl. fee"], "other keys untouched");
-    CHECK([t[@"nested"][@"item_box_buyer_protection_fee_includes_title"] isEqualToString:@"%{price} inclus"],
-          "other languages untouched");
-}
-
 static BOOL Incl(NSString *s) { return [HVRewriter inclRangeInPriceText:s].location != NSNotFound; }
 
 static void TestInclText(void) {
@@ -415,11 +427,32 @@ static void TestInclText(void) {
     CHECK(!Incl(@"£7.70 incl. Buyer Protection fee"), "longer text untouched");
 }
 
+static BOOL Total(NSString *s) { return [[HVRewriter shared] totalLabelRangeInPriceText:s].location != NSNotFound; }
+
+static void TestTotalLabelOnlyForRewrittenAmounts(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeMinimal;
+    // 1234.50 + 0.95 + 2.00 = 1237.45 and 5.00 + 0.95 + 1.75 = 7.70
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@,%@]}",
+               Listing(@"1401", @"1234.50", @"0.95", @"2.00", @"{}", nil),
+               Listing(@"1402", @"5.00", @"0.95", @"1.75", @"{}", nil)], NULL);
+    CHECK(Total(@"£7.70 incl."), "rewritten total relabelled");
+    CHECK(Total(@"7,70 € incl."), "comma decimal");
+    CHECK(Total(@"£1,237.45 incl. \uFFFC"), "grouping separator");
+    CHECK(Total(@"1.237,45 € incl."), "continental grouping");
+    CHECK(!Total(@"£5.95 incl."), "item + buyer protection only keeps incl.");
+    CHECK(!Total(@"£7.71 incl."), "other amount keeps incl.");
+    CHECK(!Total(@"£7.70"), "no incl, nothing to change");
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
         TestCatalogue();
         TestOfferPriceUsedWhenLower();
+        TestOfferUsesServerTotal();
+        TestFullModeKeepsOfferWithKeepItemPrice();
         TestHomepageVertical();
         TestCacheForListsWithoutShipping();
         TestItemDetailsUntouched();
@@ -434,8 +467,8 @@ int main(void) {
         TestBlocker();
         TestPromoted();
         TestKeepItemPrice();
-        TestRelabel();
         TestInclText();
+        TestTotalLabelOnlyForRewrittenAmounts();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

@@ -162,7 +162,7 @@ static NSDate *gHVFallbackBlockedUntil;
 static NSUInteger gHVFallbackConsecutiveFailures;
 static NSUInteger gHVItemServicesFailures;
 static NSUInteger gHVItemServicesSuccesses;
-static NSMutableSet<NSString *> *gHVFallbackTried;
+static NSMutableDictionary<NSString *, NSDate *> *gHVFallbackTried;   // item id -> when it was looked up
 static NSLock *gHVFallbackLock;
 static NSUInteger gHVInFlight;
 static NSMutableArray *gHVQueue;
@@ -215,6 +215,8 @@ void HVClearPostageCache(void) {
     [gHVFallbackTried removeAllObjects];
     gHVFallbackBlockedUntil = nil;
     gHVFallbackConsecutiveFailures = 0;
+    gHVItemServicesFailures = 0;
+    gHVItemServicesSuccesses = 0;
     [gHVFallbackLock unlock];
     [[NSFileManager defaultManager] removeItemAtURL:HVShippingCacheURL() error:nil];
 }
@@ -222,7 +224,7 @@ void HVClearPostageCache(void) {
 static void HVFallbackSetup(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gHVFallbackTried = [NSMutableSet new];
+        gHVFallbackTried = [NSMutableDictionary new];
         gHVFallbackLock = [NSLock new];
         gHVQueue = [NSMutableArray new];
     });
@@ -307,7 +309,14 @@ static NSURLRequest *HVOrderServicesRequest(NSURLRequest *original, NSDictionary
     return r;
 }
 
-typedef NS_ENUM(NSInteger, HVLookupResult) { HVLookupFound, HVLookupNoPostage, HVLookupFailed, HVLookupBlocked };
+typedef NS_ENUM(NSInteger, HVLookupResult) {
+    HVLookupFound,         // 2xx with postage
+    HVLookupNoPostage,     // 2xx without postage: the service works, the item has none
+    HVLookupFailed,        // the server answered with an error status
+    HVLookupBlocked,       // 401 / 403 / 429
+    HVLookupNetworkError,  // no answer (offline, timeout ...): says nothing about the endpoint
+    HVLookupNotAttempted,  // no request could be made (no order value for the POST)
+};
 
 /// One HTTP lookup; reports the outcome through `done`.
 static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemId, void (^done)(HVLookupResult)) {
@@ -317,7 +326,7 @@ static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemI
         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         if (error) {
             HVDiagCount([label stringByAppendingString:@"Errors"], error.localizedDescription ?: @"error");
-            done(HVLookupFailed);
+            done(HVLookupNetworkError);
             return;
         }
         HVDiagCount([label stringByAppendingString:@"HTTP"], [NSString stringWithFormat:@"%ld", (long)status]);
@@ -347,28 +356,32 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
     void (^record)(HVLookupResult) = ^(HVLookupResult r) {
         [gHVFallbackLock lock];
         if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:120]; // back off 2 min
-        // Not answered: let a later page load try this item again.
-        if (r == HVLookupFailed || r == HVLookupBlocked) [gHVFallbackTried removeObject:itemId];
-        gHVFallbackConsecutiveFailures = (r == HVLookupFound) ? 0 : gHVFallbackConsecutiveFailures + 1;
+        // No usable answer: let a later page load try this item again.
+        if (r != HVLookupFound && r != HVLookupNoPostage) [gHVFallbackTried removeObjectForKey:itemId];
+        // Only error answers from the server count towards giving up. An item without
+        // postage is a valid answer, and a lost connection says nothing about the service.
+        if (r == HVLookupFound) gHVFallbackConsecutiveFailures = 0;
+        else if (r == HVLookupFailed || r == HVLookupBlocked) gHVFallbackConsecutiveFailures++;
         if (gHVFallbackConsecutiveFailures >= 12) gHVFallbackBlockedUntil = [NSDate distantFuture];  // give up this run
         [gHVFallbackLock unlock];
         done();
     };
-    void (^orderServices)(void) = ^{
-        if (!item[@"orderValue"]) { record(HVLookupFailed); return; }
+    // `unavailable`: what to report when the POST cannot be made for this item.
+    void (^orderServices)(HVLookupResult) = ^(HVLookupResult unavailable) {
+        if (!item[@"orderValue"]) { record(unavailable); return; }
         HVLookupOnce(HVOrderServicesRequest(original, item), @"orderServices", itemId, record);
     };
     [gHVFallbackLock lock];
     BOOL itemServicesBroken = gHVItemServicesSuccesses == 0 && gHVItemServicesFailures >= 5;
     [gHVFallbackLock unlock];
-    if (itemServicesBroken) { orderServices(); return; }
+    if (itemServicesBroken) { orderServices(HVLookupNotAttempted); return; }
 
     HVLookupOnce(HVItemServicesRequest(original, itemId), @"itemServices", itemId, ^(HVLookupResult r) {
         [gHVFallbackLock lock];
-        if (r == HVLookupFound) gHVItemServicesSuccesses++;
-        else if (r == HVLookupFailed) gHVItemServicesFailures++;
+        if (r == HVLookupFound || r == HVLookupNoPostage) gHVItemServicesSuccesses++;
+        else if (r == HVLookupFailed) gHVItemServicesFailures++;   // an HTTP error answer, not a lost connection
         [gHVFallbackLock unlock];
-        if (r == HVLookupFailed) orderServices();
+        if (r == HVLookupFailed) orderServices(HVLookupFailed);
         else record(r);
     });
 }
@@ -379,11 +392,21 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
 static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
     HVFallbackSetup();
     NSMutableArray *todo = [NSMutableArray new];
+    // A lookup is good for as long as the postage it cached: after that the item
+    // shows up as missing again and must be looked up again.
+    NSTimeInterval maxAge = [HVRewriter shared].cacheMaxAge;
+    NSDate *now = [NSDate date];
     [gHVFallbackLock lock];
+    if (gHVFallbackTried.count > 5000) {
+        for (NSString *key in [gHVFallbackTried allKeys]) {
+            if ([now timeIntervalSinceDate:gHVFallbackTried[key]] >= maxAge) [gHVFallbackTried removeObjectForKey:key];
+        }
+    }
     for (NSDictionary *item in items) {
         if (todo.count >= kHVMaxLookupsPerResponse) break;
-        if ([gHVFallbackTried containsObject:item[@"id"]]) continue;
-        [gHVFallbackTried addObject:item[@"id"]];
+        NSDate *tried = gHVFallbackTried[item[@"id"]];
+        if (tried && [now timeIntervalSinceDate:tried] < maxAge) continue;
+        gHVFallbackTried[item[@"id"]] = now;
         [todo addObject:item];
     }
     [gHVFallbackLock unlock];
@@ -404,7 +427,7 @@ static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *origin
         HVLimited(^(void (^slotDone)(void)) {
             if (!HVFallbackAllowed()) {
                 [gHVFallbackLock lock];
-                [gHVFallbackTried removeObject:item[@"id"]]; // not attempted: try again later
+                [gHVFallbackTried removeObjectForKey:item[@"id"]]; // not attempted: try again later
                 [gHVFallbackLock unlock];
                 slotDone();
                 dispatch_group_leave(group);
@@ -450,7 +473,9 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     BOOL translations = HVIsTranslationsRequest(req.URL);
     if (translations) {
         // Always fetch a full copy: a 304 would keep whatever the app cached before,
-        // so switching the label on or off would never take effect.
+        // including a copy an older build of this dylib relabelled for every card.
+        // The bundle itself is passed through unchanged: "incl." -> "total" is done
+        // per label (HVLabels.m), only for prices that really are totals.
         [req setValue:nil forHTTPHeaderField:@"If-None-Match"];
         [req setValue:nil forHTTPHeaderField:@"If-Modified-Since"];
         req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
@@ -506,16 +531,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (translations) {
-            if (http.statusCode < 200 || http.statusCode >= 300 || !data.length ||
-                [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedKeepInclLabel"]) {
-                finish(data, @"translations passthrough");
-                return;
-            }
-            id strings = [[HVRewriter shared] mutableJSONFromData:data];
-            NSUInteger changed = strings ? [[HVRewriter shared] relabelInclIn:strings] : 0;
-            HVDiagCount(@"inclLabelsRelabelled", [NSString stringWithFormat:@"%lu", (unsigned long)changed]);
-            NSData *out = changed ? [NSJSONSerialization dataWithJSONObject:strings options:0 error:nil] : nil;
-            finish(out ?: data, [NSString stringWithFormat:@"translations · relabelled %lu", (unsigned long)changed]);
+            finish(data, @"translations passthrough");
             return;
         }
         NSString *type = [http valueForHTTPHeaderField:@"Content-Type"].lowercaseString ?: @"";

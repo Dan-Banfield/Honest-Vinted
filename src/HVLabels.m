@@ -6,7 +6,10 @@
 // re-downloads now and then, so changing the download alone isn't reliable.
 // Instead the text is changed as it's put on screen: -[UILabel setText:] and
 // -setAttributedText: are wrapped, and only text that is exactly a price followed
-// by "incl." is touched (see +[HVRewriter inclRangeInPriceText:]).
+// by "incl." is touched (see +[HVRewriter inclRangeInPriceText:]), and only when
+// that price is a total the rewriter wrote into a card. Any other "£5.95 incl."
+// (rewriting off, postage unknown, a page that isn't rewritten) is still item +
+// buyer protection only, so it keeps saying "incl.".
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -14,12 +17,13 @@
 #import "HVDiagnostics.h"
 
 static BOOL HVRelabelOn(void) {
-    return ![[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedKeepInclLabel"];
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    return ![u boolForKey:@"HonestVintedKeepInclLabel"] && ![u boolForKey:@"HonestVintedDisabled"];
 }
 
 static NSString *HVRelabelString(NSString *s) {
     if (![s isKindOfClass:[NSString class]] || !HVRelabelOn()) return s;
-    NSRange r = [HVRewriter inclRangeInPriceText:s];
+    NSRange r = [[HVRewriter shared] totalLabelRangeInPriceText:s];
     if (r.location == NSNotFound) return s;
     HVDiagIncrement(@"inclLabelsShownAsTotal");
     return [s stringByReplacingCharactersInRange:r withString:@"total"];
@@ -27,7 +31,7 @@ static NSString *HVRelabelString(NSString *s) {
 
 static NSAttributedString *HVRelabelAttributed(NSAttributedString *a) {
     if (![a isKindOfClass:[NSAttributedString class]] || !HVRelabelOn()) return a;
-    NSRange r = [HVRewriter inclRangeInPriceText:a.string];
+    NSRange r = [[HVRewriter shared] totalLabelRangeInPriceText:a.string];
     if (r.location == NSNotFound) return a;
     HVDiagIncrement(@"inclLabelsShownAsTotal");
     NSMutableAttributedString *m = [a mutableCopy];

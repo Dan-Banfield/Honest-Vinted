@@ -71,15 +71,15 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Used for the promoted-wardrobes carousel. Returns how many elements were removed.
 - (NSUInteger)emptyTopLevelArraysIn:(id)root;
 
-/// In a translations bundle, changes "incl." to "total" in the feed card's
-/// "<price> incl." strings (item_box_buyer_protection_fee[_pro]_includes_title).
-/// Placeholders are kept. Returns how many strings changed.
-- (NSUInteger)relabelInclIn:(id)root;
-
 /// For on-screen text shaped like "<price> incl." (e.g. "£7.70 incl.", optionally
 /// followed by spaces or an attachment character for the ⓘ icon): the range of
 /// "incl."/"incl". {NSNotFound, 0} for anything else.
 + (NSRange)inclRangeInPriceText:(NSString *)text;
+
+/// Like inclRangeInPriceText:, but only when the price in `text` is a total this
+/// rewriter wrote into a card, so "incl." can honestly become "total".
+/// {NSNotFound, 0} otherwise.
+- (NSRange)totalLabelRangeInPriceText:(NSString *)text;
 
 /// Compact structure of a JSON value (keys, first array element, short values).
 + (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;

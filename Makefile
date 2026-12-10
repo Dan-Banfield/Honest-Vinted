@@ -22,12 +22,12 @@ IOS_FLAGS = -arch arm64 -isysroot "$(IOS_SDK)" -miphoneos-version-min=$(MIN_IOS)
 	-install_name @rpath/$(NAME).dylib \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework Security -framework CoreText
 
-$(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
+$(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h src/HVBlocker.h
 	@mkdir -p $(BUILD)
 	$(IOS_CC) $(IOS_FLAGS) -DHV_BADGE=0 -o $@ $(SOURCES)
 	codesign --force --sign - $@
 
-$(BUILD)/$(NAME)-debug.dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
+$(BUILD)/$(NAME)-debug.dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h src/HVBlocker.h
 	@mkdir -p $(BUILD)
 	$(IOS_CC) $(IOS_FLAGS) -DHV_BADGE=1 -o $@ $(SOURCES)
 	codesign --force --sign - $@

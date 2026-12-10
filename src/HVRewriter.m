@@ -214,6 +214,7 @@ static NSString *HVListingCurrency(NSDictionary *d) {
     NSLock *_lock;
     NSMutableDictionary<NSString *, NSNumber *> *_stats;
     NSMutableDictionary<NSString *, NSString *> *_samples; // key signature -> JSON
+    NSMutableSet<NSString *> *_shownTotals; // HVFormat of every total written into a card
     BOOL _cacheDirty;
 }
 
@@ -296,6 +297,7 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
         _lock = [NSLock new];
         _stats = [NSMutableDictionary new];
         _samples = [NSMutableDictionary new];
+        _shownTotals = [NSMutableSet new];
         _cacheMaxAge = 6 * 3600;
         _keepItemPrice = YES;
     }
@@ -491,51 +493,6 @@ static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
     return removed;
 }
 
-static NSString *HVRelabel(NSString *s) {
-    static NSRegularExpression *re;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        re = [NSRegularExpression regularExpressionWithPattern:@"\\bincl\\b\\.?" options:0 error:nil];
-    });
-    return [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"total"];
-}
-
-static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
-    if (depth > kHVMaxDepth) return 0;
-    NSUInteger n = 0;
-    if ([node isKindOfClass:[NSMutableDictionary class]]) {
-        static NSSet *keys;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            keys = [NSSet setWithArray:@[@"item_box_buyer_protection_fee_includes_title",
-                                         @"item_box_buyer_protection_fee_pro_includes_title"]];
-        });
-        NSMutableDictionary *d = node;
-        for (id k in [d allKeys]) {
-            BOOL target = inTarget || ([k isKindOfClass:[NSString class]] && [keys containsObject:k]);
-            id v = d[k];
-            if (target && [v isKindOfClass:[NSString class]]) {
-                NSString *r = HVRelabel(v);
-                if (![r isEqualToString:v]) { d[k] = r; n++; }
-            } else if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
-                n += HVRelabelNode(v, target, depth + 1);   // plural forms etc. stay inside the target key
-            }
-        }
-    } else if ([node isKindOfClass:[NSMutableArray class]]) {
-        NSMutableArray *a = node;
-        for (NSUInteger i = 0; i < a.count; i++) {
-            id v = a[i];
-            if (inTarget && [v isKindOfClass:[NSString class]]) {
-                NSString *r = HVRelabel(v);
-                if (![r isEqualToString:v]) { a[i] = r; n++; }
-            } else {
-                n += HVRelabelNode(v, inTarget, depth + 1);
-            }
-        }
-    }
-    return n;
-}
-
 + (NSRange)inclRangeInPriceText:(NSString *)text {
     if (text.length < 6 || text.length > 40 || [text rangeOfString:@"incl"].location == NSNotFound) {
         return NSMakeRange(NSNotFound, 0);
@@ -551,10 +508,6 @@ static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
     });
     NSTextCheckingResult *m = [re firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
     return m ? [m rangeAtIndex:1] : NSMakeRange(NSNotFound, 0);
-}
-
-- (NSUInteger)relabelInclIn:(id)root {
-    return HVRelabelNode(root, NO, 0);
 }
 
 - (NSUInteger)rewriteJSONObject:(id)object {
@@ -600,11 +553,36 @@ static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
     // 1. Item price + buyer protection.
     NSDecimalNumber *itemAndProtection = nil;
     if (pricingUsable) {
-        NSDecimalNumber *item = HVMoney(HVGet(pricing, @"order_price"), currency);
-        item = HVMin(item, HVMoney(HVGet(pricing, @"offer_price"), currency));
+        NSDecimalNumber *order = HVMoney(HVGet(pricing, @"order_price"), currency);
+        NSDecimalNumber *offer = HVMoney(HVGet(pricing, @"offer_price"), currency);
+        NSDecimalNumber *item = HVMin(order, offer);
         id bpObj = HVGet(pricing, @"buyer_protection");
         NSDecimalNumber *bp = HVIsDict(bpObj) ? HVMoney(HVGet(((NSDictionary *)bpObj), @"final_price"), currency) : nil;
-        if (item && bp) itemAndProtection = [item decimalNumberByAdding:bp];
+        BOOL offerWins = order && offer && [offer compare:order] == NSOrderedAscending;
+        if (offerWins && bp) {
+            // Buyer protection is a share of the price paid, but buyer_protection is
+            // worked out on the asking price, so offer + bp is too high. Prefer a
+            // server total that already reflects the offer: more than the offer, and
+            // no more than offer + the asking-price fee.
+            NSDecimalNumber *ceiling = [offer decimalNumberByAdding:bp];
+            NSDecimalNumber *figures[] = {HVMoney(HVGet(pricing, @"total_price"), currency),
+                                          HVMoney(HVGet(d, @"total_item_price"), currency)};
+            for (size_t i = 0; i < sizeof figures / sizeof figures[0]; i++) {
+                NSDecimalNumber *figure = figures[i];
+                if (figure && [figure compare:offer] == NSOrderedDescending && [figure compare:ceiling] != NSOrderedDescending) {
+                    itemAndProtection = figure;
+                    [self bump:@"offerTotalsFromServer"];
+                    break;
+                }
+            }
+            if (!itemAndProtection) {
+                // No such figure: offer + the asking-price fee is an upper bound.
+                itemAndProtection = ceiling;
+                [self bump:@"offerTotalsUpperBound"];
+            }
+        } else if (item && bp) {
+            itemAndProtection = [item decimalNumberByAdding:bp];
+        }
     }
     if (!itemAndProtection) {
         // total_item_price is the server's "incl. Buyer Protection" figure
@@ -659,15 +637,60 @@ static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
         HVSetAmount(HVGet(d, @"service_fee"), @"0.00");
         HVRemove(d, @"discount");
         if (p) {
-            HVRemove(p, @"offer_price");
+            // With keepItemPrice the grey line must still show the accepted offer.
+            if (!keep) HVRemove(p, @"offer_price");
             HVZeroFee(HVGet(p, @"buyer_protection"));
             HVZeroFee(p[@"shipping"]);
         }
     }
 
     HVMark(d);
+    [_lock lock];
+    if (_shownTotals.count >= kHVMaxCacheEntries) [_shownTotals removeAllObjects];
+    [_shownTotals addObject:amount];
+    [_lock unlock];
     [self bump:@"listingsRewritten"];
     return YES;
+}
+
+/// The amount in on-screen price text ("£1,234.50", "7,70 €"), or nil. A last
+/// separator followed by one or two digits is the decimal point; any other
+/// separators are thousands grouping.
+static NSDecimalNumber *HVShownAmount(NSString *text) {
+    NSMutableString *digits = [NSMutableString new];
+    NSInteger decimalAt = -1;   // number of digits before the decimal point
+    NSUInteger digitsSinceSep = 0;
+    BOOL sawSep = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c >= '0' && c <= '9') {
+            [digits appendFormat:@"%C", c];
+            digitsSinceSep++;
+        } else if ((c == '.' || c == ',') && digits.length) {
+            sawSep = YES;
+            decimalAt = (NSInteger)digits.length;
+            digitsSinceSep = 0;
+        }
+    }
+    if (!digits.length) return nil;
+    NSString *number = digits;
+    if (sawSep && (digitsSinceSep == 1 || digitsSinceSep == 2)) {
+        number = [NSString stringWithFormat:@"%@.%@", [digits substringToIndex:(NSUInteger)decimalAt],
+                                            [digits substringFromIndex:(NSUInteger)decimalAt]];
+    }
+    return HVDecimal(number);
+}
+
+- (NSRange)totalLabelRangeInPriceText:(NSString *)text {
+    NSRange r = [HVRewriter inclRangeInPriceText:text];
+    if (r.location == NSNotFound) return r;
+    NSDecimalNumber *shown = HVShownAmount([text substringToIndex:r.location]);
+    if (!shown) return NSMakeRange(NSNotFound, 0);
+    NSString *key = HVFormat(shown);
+    [_lock lock];
+    BOOL ours = [_shownTotals containsObject:key];
+    [_lock unlock];
+    return ours ? r : NSMakeRange(NSNotFound, 0);
 }
 
 @end
