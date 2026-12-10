@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="docs/media/logo.png" width="128" height="128" alt="Honest Vinted logo" />
+</p>
+
 <h1>Honest Vinted</h1>
 
 <p><strong>True checkout prices for the Vinted iOS app.</strong></p>
@@ -162,6 +166,7 @@ defaults write lt.manodrabuziai.fr HonestVintedDisabled -bool YES
 ├── .github/workflows/build.yml   # macOS CI: host tests, release/debug arm64 builds, tag releases
 ├── Makefile                      # arm64 iOS dylib and macOS host test targets
 ├── docs/media/
+│   ├── logo.png                  # Project icon
 │   ├── architecture.png          # Runtime pipeline and hook overview
 │   ├── menu-1.png                # Settings menu: Prices
 │   ├── menu-2.png                # Settings menu: Feed, Privacy, Appearance
