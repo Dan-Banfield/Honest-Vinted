@@ -8,7 +8,7 @@
 
 <p><strong>True checkout prices, ad and tracker blocking, liquid-glass redesign and much more for the Vinted iOS app.</strong></p>
 
-<p>An injected Objective-C library that updates each listing card in your feed with the item price (or accepted offer), Buyer Protection fee, and cheapest postage option before you tap into it.</p>
+<p>An injected Objective-C library that can display the total price of an item including its cheapest shipping option before checking out, block ads & trackers, force the liquid-glass redesign and more!</p>
 
 <p>
   <a href="https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml"><img src="https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml/badge.svg" alt="Build dylib" /></a>
