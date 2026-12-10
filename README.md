@@ -47,41 +47,12 @@ Re-signing Vinted with a personal Apple ID also triggers two failures that have 
 ## App tweaks
 
 ### 1. Checkout totals on listing cards
-
-Every rewritten card shows:
-
-```text
-shown price = item price (or your accepted offer, if lower)
-            + Buyer Protection fee
-            + cheapest postage option
-```
-
-By default, the grey line keeps the seller's original asking price and the blue line below switches to the full checkout total. Turning off "Keep original price in grey" puts the total on both lines.
-
-| Screen | Behaviour |
-| --- | --- |
-| Homepage feed, search, catalogue results | Shows the full total using inline pricing, the 6-hour disk cache, or an on-demand postage lookup |
-| Favourites, member wardrobes, recommendations | Shows the full total from the cache or an on-demand lookup; when lookups are disabled, only items cached within the last 6 hours change |
-| Promoted wardrobes row | Emptied by default; if "Hide promoted listings" is turned off, items follow the cached-or-lookup rule above |
-| Item page, checkout, conversations | Unchanged so Vinted's own price breakdown stays visible; opening an item page also caches its postage quote |
-
-When the blue line matches a total written into a card, `incl.` is replaced on screen with `total` (for example, `£7.70 incl.` becomes `£7.70 total`). Any other `incl.` price, such as a card with unknown postage or a screen outside the feed, still excludes delivery and keeps `incl.`. Non-English labels that do not use `incl` or `incl.` are left untouched.
-
-"Cheapest postage" is the lowest `final_price` among the delivery options returned for your account and address, excluding optional add-ons like Item Verification or Electronics Verification. Checkout can still differ when a seller edits a price or a bundle discount applies. Tested against Vinted 26.48.0; if an app update changes response fields, unrecognised cards fall back to Vinted's original prices.
-
 ### 2. Quieter feeds, blocked SDKs, and Liquid Glass
-
-Promoted listing cards are dropped from the homepage feed and search results before postage lookups run, leaving favourites and member wardrobes untouched.
-
-Ad traffic fails as an unreachable host for AppLovin MAX and its partner networks (including Vungle, InMobi, Mintegral, Verve/PubNative, Unity Ads, Fyber, Moloco, Liftoff, BidMachine, Smaato, Chartboost, ironSource, Criteo, Amazon Ad System, and AppNexus; full suffix list in [src/HVBlocker.m](src/HVBlocker.m)), Google Mobile Ads (`doubleclick.net`, `googlesyndication.com`, `googleadservices.com`, `mobileads.google.com`), and Rokt. Tracking traffic is blocked for mParticle, Braze (which may also mute Vinted's marketing push notifications and in-app messages), FullStory, Adjust, Firebase Analytics, Crashlytics, and Facebook app-event endpoints while leaving Facebook login open.
-
-Vinted's own hosts, DataDome (`datadome.co`, `captcha-delivery.com`), Incognia, OneTrust (`onetrust.com`, `onetrust.io`, `cookielaw.org`), and `adj.st` deep links are allowlisted so anti-fraud checks, consent prompts, and universal links keep working. Filtering applies only to Vinted's `URLSession` traffic; requests made inside web views are not filtered. On iOS 26 and later, the Liquid Glass toggle turns on Vinted's updated interface even on accounts outside the rollout.
-
 ### 3. In-app menu, sideload fixes, and diagnostics
 
-Holding the Home tab for 0.6 seconds opens the full-screen menu pictured at the top of the page. Vinted's BloomKit design system is Swift-only, so invoking its views from Objective-C risks runtime crashes. The menu is plain UIKit using Vinted's `V-Inter` font loaded from `BloomKit.framework` and the teal tint read from the tab bar (falling back to `#007782`), so it picks up the grouped Liquid Glass look on iOS 26 automatically.
+## Hold the Home tab for half a second to open the full-screen tweak menu.
 
-Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage cache. Tapping the badge shows live counts and cycles rewrite modes (`A · minimal`, `B · price only`, `C · full`, `off`); holding it copies the full report and saves a copy to `Documents/HonestVinted-report.txt`.
+Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage cache.
 
 The iCloud crash guard stays active even when price rewriting is turned off. Keychain and app-group redirection stays on by default so you only need to sign in once after installing a re-signed build.
 
@@ -90,20 +61,6 @@ The iCloud crash guard stays active even when price rewriting is turned off. Key
 <p align="center">
   <img src="docs/media/architecture.png" width="100%" alt="Honest Vinted runtime architecture showing URLSession interception, ad/tracker blocking, bounded postage lookup, in-place JSON rewriting, launch sideload hooks, UIKit menu, diagnostics, and UILabel relabelling" />
 </p>
-
-1. Runtime-only network interception ([src/Tweak.m](src/Tweak.m), [src/HVBlocker.m](src/HVBlocker.m)). An `__attribute__((constructor))` function installs `HVURLProtocol` using `objc/runtime.h` alone: `registerClass:` covers `NSURLSession.sharedSession`, while replacements on `+[NSURLSession sessionWithConfiguration:]` and `+[NSURLSession sessionWithConfiguration:delegate:delegateQueue:]` prepend the protocol to every non-background session (configs with an `identifier` are skipped). A thread-local flag and the `HonestVintedHandled` request property keep the library's own inner sessions out of the loop, covering `async/await` calls, completion-handler tasks, and Ktor/KMP sessions together. Blocked ad and tracker URLs immediately return `NSURLErrorCannotFindHost`. Checkout, chat, payment, OAuth, and image-CDN paths bypass the protocol, while `localisation-assets.vinted.*` JSON downloads pass through verbatim with `If-None-Match` and `If-Modified-Since` stripped so any copy cached after modification by an older build gets refreshed.
-
-2. Schema-preserving JSON rewriting and offer arithmetic ([src/HVRewriter.m](src/HVRewriter.m)). Cards are matched structurally: a dictionary containing a monetary amount under `price`, `pricing.order_price`, or `pricing.total_price`, paired with `item_box` or `content_source`, and carrying no `description` key (excluding detail DTOs). Every key lookup checks both `snake_case` and a cached `camelCase` form. Sums run in `NSDecimalNumber` with POSIX decimal parsing and `NSRoundPlain` rounding to two decimal places; `missing_data` blocks and mismatched currencies are skipped. When an accepted `offer_price` is lower than `order_price`, Vinted still computes `buyer_protection.final_price` from the asking price, so the rewriter prefers a server-supplied `pricing.total_price` or `total_item_price` falling strictly above `offer_price` and at or below `offer_price + buyer_protection`, using that sum as an upper bound when neither matches. Only `amount` strings change in place without adding or deleting dictionary keys, and rewritten objects are marked via `objc_setAssociatedObject` so repeated passes are no-ops. Mode `0` (`A · minimal`, default) rewrites `total_item_price` and `pricing.total_price` (plus item-price fields when `HonestVintedTotalEverywhere` is set); mode `1` (`B · price only`) restricts edits to top-level `total_item_price` (and `price` when `HonestVintedTotalEverywhere` is set), leaving `pricing` untouched; mode `2` (`C · full`) extends minimal mode by zeroing `service_fee`, `buyer_protection`, and `shipping` option amounts and setting discount fields (plus `pricing.offer_price` when `HonestVintedTotalEverywhere` is set) to `null`.
-
-3. Bounded postage lookups with disk persistence ([src/Tweak.m](src/Tweak.m), [src/HVRewriter.m](src/HVRewriter.m)). Promoted rows are removed first so lookups are never issued for hidden items. For remaining cards lacking inline or cached postage, `fallbackSession` (4-second request timeout) calls `GET /pricing/public/api/v1/items/{id}/services` on `api.edge.vinted.com`, updating the host automatically whenever Vinted makes its own item-page pricing call. On an HTTP error status it retries with `POST /pricing/public/api/v1/order/services?calculate-30days-lowest-price=false` and the item's `order_value`; after 5 HTTP failures on the GET endpoint with zero successes it moves straight to the POST fallback. Requests run at most 8 in flight and 150 per response, holding a feed response for at most 6 seconds while slower lookups continue finishing into the cache. Receiving `401`, `403`, or `429` pauses lookups for 2 minutes, and 12 consecutive server error or blocked responses stop lookups for the current launch (items with no postage and transport errors are not counted). Cached postage expires after 6 hours, caps at 20,000 entries, and flushes atomically to `Caches/HonestVinted-postage.plist` at most once every 10 seconds.
-
-4. Verified on-screen relabelling ([src/HVLabels.m](src/HVLabels.m), [src/HVRewriter.m](src/HVRewriter.m)). Because the app keeps cached translation bundles across sessions, mutating downloaded JSON can leave stale `total` text next to prices that lack postage. Wrapping `-[UILabel setText:]` and `-[UILabel setAttributedText:]` preserves text attributes, matches standalone `<price> incl.` strings (including `.` or `,` decimal separators, thousands grouping, currency codes, and trailing `U+FFFC` attachment characters for the info icon), and substitutes `total` only when the parsed amount appears in the rewriter's `_shownTotals` set (capped at 20,000 entries).
-
-5. Entitlement-free sideload fixes and launch flag override ([src/SideloadFixes.m](src/SideloadFixes.m), [src/KeychainFix.m](src/KeychainFix.m), [src/Tweak.m](src/Tweak.m)). `HVInstallSideloadFixes` inspects `com.apple.developer.icloud-services` and `com.apple.developer.icloud-container-identifiers` via dynamically resolved `SecTaskCopyValueForEntitlement` calls and wraps `+[CKContainer defaultContainer]` and `+containerWithIdentifier:`. When entitlements are absent or CloudKit throws `CKException`, a sticky flag routes all later calls to `HVStubCKContainer` so execution never re-enters a failed `dispatch_once`. At the start of `HVInit`, `ios_liquid_glass_design_prod` is also set to `YES` in `NSUserDefaults.standard` before Vinted reads its cached override for `UIDesignRequiresCompatibility`.
-
-   For login persistence, `_dyld_register_func_for_add_image` scans only Mach-O binaries inside the main app bundle, remaps pages with `vm_protect`, and rebinds `S_LAZY_SYMBOL_POINTERS` and `S_NON_LAZY_SYMBOL_POINTERS` entries across `__DATA`, `__DATA_CONST`, and `__AUTH_CONST` for `SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate`, and `SecItemDelete`. Unentitled access groups (such as `4Y2CNF6C99.com.vinted.keychain-group`) are replaced with the binary's first concrete `keychain-access-groups` entry (skipping wildcards and `com.apple.token`) or removed for the default group; calls returning `errSecMissingEntitlement` (`-34018`) retry without the group and then without `kSecAttrSynchronizable`, while non-add reads returning `errSecItemNotFound` retry once without the group. When `-[NSFileManager containerURLForSecurityApplicationGroupIdentifier:]` returns `nil`, the hook falls back to `Application Support/HonestVintedAppGroups/<groupId>`.
-
-`HVRewriter` and `HVBlocker` link only Foundation, so GitHub Actions builds and runs [tests/RewriterTests.m](tests/RewriterTests.m) directly on `macos-15` (Xcode 16.4) on every push and pull request. On commit `8779efa`, the suite passed with 119 checks and 0 failures across 20 test functions covering catalogue responses, accepted offers, homepage verticals, `camelCase` keys, pricing-only cards, cache persistence and staleness, promoted filtering, host suffix matching, and `incl.` relabelling. Reports built by [src/HVDiagnostics.m](src/HVDiagnostics.m) strip query-string values and omit request headers, cookies, auth tokens, and keychain contents; debug builds (`HV_BADGE=1`) also store up to 250 deduplicated keychain status lines across launches.
 
 ## Quick start
 
