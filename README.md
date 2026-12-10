@@ -36,6 +36,15 @@
 
 Unzip the archive to get `HonestVinted.dylib` (arm64, iOS 15.0+, ad-hoc signed, built from commit `96beb5a`). GitHub requires signing in to download workflow artifacts, and this artifact expires on 10 March 2027. For a newer build, or the `HonestVinted-debug-dylib` build with diagnostic features, download from the latest [Build dylib](https://github.com/Dan-Banfield/Honest-Vinted/actions/workflows/build.yml) run.
 
+## App tweaks
+1. Checkout totals on listing cards
+2. Quieter feeds, blocked SDKs, and Liquid Glass
+3. In-app menu, sideload fixes, and diagnostics
+
+## Hold the Home tab for half a second to open the full-screen tweak menu.
+Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage cache.
+The iCloud crash guard stays active even when price rewriting is turned off. Keychain and app-group redirection stays on by default so you only need to sign in once after installing a re-signed build.
+
 ## Why I built Honest Vinted
 
 Scrolling through Vinted makes cheap listings look far better than they are at checkout. An item tagged at £3 routinely comes to £6.50 once Buyer Protection and the lowest delivery fee get added, so comparing listings means tapping into each one individually and doing mental arithmetic.
@@ -43,18 +52,6 @@ Scrolling through Vinted makes cheap listings look far better than they are at c
 Honest Vinted injects directly into the iOS app as a single dynamic library (`HonestVinted.dylib`). Before a feed page reaches the screen, it takes the seller's price (or your accepted offer when lower), adds Buyer Protection and the cheapest postage returned for your account and delivery address, and updates the card in place. When Vinted omits postage from the feed payload, the library fetches it using Vinted's own pricing service and saves the result locally for six hours. If postage cannot be confirmed for an item, that card is left alone so you never see an incomplete figure pretending to be a total.
 
 Re-signing Vinted with a personal Apple ID also triggers two failures that have nothing to do with pricing. The app crashes immediately on launch without iCloud entitlements, and it signs you out on every restart because iOS blocks access to Vinted's original keychain group. Both fixes live inside the same library, with no dependency on Substrate or ElleKit, so it works with Sideloadly, Feather, eSign, TrollFools, or a jailbreak loader. On top of that, I added switches to hide promoted items, block ad and tracking networks, and turn on Vinted's iOS 26 Liquid Glass design.
-
-## App tweaks
-
-### 1. Checkout totals on listing cards
-### 2. Quieter feeds, blocked SDKs, and Liquid Glass
-### 3. In-app menu, sideload fixes, and diagnostics
-
-## Hold the Home tab for half a second to open the full-screen tweak menu.
-
-Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage cache.
-
-The iCloud crash guard stays active even when price rewriting is turned off. Keychain and app-group redirection stays on by default so you only need to sign in once after installing a re-signed build.
 
 ## Under the hood
 
