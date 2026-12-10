@@ -71,6 +71,10 @@ A re-signed Vinted signs you out every time it launches. The app keeps its login
 
 Inside the app's own binaries, the dylib redirects `SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate` and `SecItemDelete` (by rebinding their symbol pointers; system libraries are untouched). Any access group the app isn't entitled to is swapped for the first `keychain-access-groups` entry it is signed with, or dropped so iOS uses the app's default group. The app also keeps data in the app group `group.lt.vinted.vinted`, which a re-signed app can't use either. When iOS returns no container for a group, the dylib hands the app a folder inside its own container instead. You have to sign in once after installing; after that, the login is kept. This is always on; set `HonestVintedNoKeychainFix` to turn it off.
 
+## Liquid Glass
+
+Vinted's iOS 26 "Liquid Glass" design is rolled out per account with the remote flag `ios_liquid_glass_design_prod`. The app's Info.plist opts out (`UIDesignRequiresCompatibility = YES`), but Vinted swizzles `NSBundle` to answer that key with the inverse of the flag. It caches the flag in `NSUserDefaults.standard` under the flag's own name and reads it once at launch. The dylib sets that cached value to `YES` at every launch, before the app reads it, so the new design is always on (iOS 26 or later only). Set `HonestVintedNoLiquidGlass` to leave the flag alone.
+
 ## Caveats
 
 * "Cheapest postage" is the lowest `final_price` among the delivery options the server returns for your account and address. It doesn't include optional extras such as Item Verification or Electronics Verification.

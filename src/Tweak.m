@@ -565,8 +565,23 @@ static void HVHookSessionFactories(void) {
     }
 }
 
+/// Liquid Glass: Vinted gates its iOS 26 design behind the remote flag
+/// "ios_liquid_glass_design_prod". The app caches the flag in
+/// NSUserDefaults.standard under that same key and, once at launch, answers
+/// -[NSBundle objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"] with
+/// its inverse (the Info.plist itself says YES). VintedUI's
+/// DesignAppearance.isLiquidGlassApplied is derived from that answer. The app then
+/// writes the account's live flag back for the next launch, so set it on every
+/// launch, before the app's code runs.
+static void HVForceLiquidGlass(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    if ([u boolForKey:@"HonestVintedNoLiquidGlass"]) return;
+    [u setBool:YES forKey:@"ios_liquid_glass_design_prod"];
+}
+
 __attribute__((constructor)) static void HVInit(void) {
     @autoreleasepool {
+        HVForceLiquidGlass();
         // Crash fixes first, and independent of the price feature.
         HVInstallSideloadFixes();
         @try {
