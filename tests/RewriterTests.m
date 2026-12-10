@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import "../src/HVRewriter.h"
+#import "../src/HVBlocker.h"
 
 static int gFailures = 0;
 static int gChecks = 0;
@@ -322,6 +323,50 @@ static void TestCachePersistence(void) {
     rw.cacheMaxAge = 6 * 3600;
 }
 
+static NSString *Cat(NSString *u) { return HVBlockCategory([NSURL URLWithString:u], NO, NO); }
+
+static void TestBlocker(void) {
+    CHECK([Cat(@"https://ms.applovin.com/x") isEqualToString:@"ad"], "applovin blocked");
+    CHECK([Cat(@"https://apps.rokt.com/x") isEqualToString:@"ad"], "rokt blocked");
+    CHECK([Cat(@"https://googleads.g.doubleclick.net/x") isEqualToString:@"ad"], "doubleclick blocked");
+    CHECK([Cat(@"https://identity.us2.mparticle.com/x") isEqualToString:@"tracker"], "mparticle blocked");
+    CHECK([Cat(@"https://sdk.fra-01.braze.eu/x") isEqualToString:@"tracker"], "braze blocked");
+    CHECK([Cat(@"https://region1.app-analytics-services.com/x") isEqualToString:@"tracker"], "firebase analytics blocked");
+    CHECK([Cat(@"https://ep2.facebook.com/x") isEqualToString:@"tracker"], "fb events host blocked");
+    CHECK([Cat(@"https://graph.facebook.com/v19.0/123/activities") isEqualToString:@"tracker"], "fb app events blocked");
+    CHECK(Cat(@"https://graph.facebook.com/v19.0/me") == nil, "fb login allowed");
+    CHECK(Cat(@"https://api.edge.vinted.com/homepage/homepage") == nil, "vinted allowed");
+    CHECK(Cat(@"https://api-sdk.datadome.co/x") == nil, "datadome allowed");
+    CHECK(Cat(@"https://geo.captcha-delivery.com/x") == nil, "captcha allowed");
+    CHECK(Cat(@"https://service2.us.incognia.com/x") == nil, "incognia allowed");
+    CHECK(Cat(@"https://mobile-data.onetrust.io/x") == nil, "onetrust allowed");
+    CHECK(Cat(@"https://4uwb.adj.st/x") == nil, "deep links allowed");
+    CHECK(Cat(@"https://notapplovin.com/x") == nil, "suffix match is on a dot boundary");
+    CHECK(HVBlockCategory([NSURL URLWithString:@"https://ms.applovin.com/x"], YES, NO) == nil, "ads can be allowed");
+    CHECK(HVBlockCategory([NSURL URLWithString:@"https://sdk.fra-01.braze.eu/x"], NO, YES) == nil, "trackers can be allowed");
+}
+
+static void TestPromoted(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    NSString *json = [NSString stringWithFormat:
+        @"{\"blocks\":[{\"type\":\"item\",\"entity\":{\"id\":\"1\",\"promoted\":1,\"price\":%@,\"item_box\":{}}},"
+         "{\"type\":\"item\",\"entity\":{\"id\":\"2\",\"promoted\":0,\"price\":%@,\"item_box\":{}}},"
+         "{\"type\":\"header\",\"entity\":{\"title\":\"Hi\",\"promoted\":true}}],"
+         "\"items\":[{\"id\":3,\"promoted\":true,\"price\":%@,\"content_source\":\"search\"},"
+         "{\"id\":4,\"promoted\":false,\"price\":%@,\"content_source\":\"search\"}],\"pagination\":{\"page\":1}}",
+        Money(@"1"), Money(@"2"), Money(@"3"), Money(@"4")];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw dropPromotedListingsIn:root] == 2, "two promoted cards dropped");
+    CHECK([root[@"blocks"] count] == 2 && [root[@"blocks"][0][@"entity"][@"id"] isEqualToString:@"2"], "homepage block dropped");
+    CHECK([root[@"blocks"][1][@"type"] isEqualToString:@"header"], "non-card blocks kept even if marked promoted");
+    CHECK([root[@"items"] count] == 1 && [root[@"items"][0][@"id"] intValue] == 4, "catalogue item dropped");
+
+    NSMutableDictionary *closets = [rw mutableJSONFromData:[@"{\"promoted_closets\":[{\"id\":1},{\"id\":2}],\"pagination\":{\"page\":1},\"tags\":[\"a\"]}" dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw emptyTopLevelArraysIn:closets] == 2, "promoted closets emptied");
+    CHECK([closets[@"promoted_closets"] count] == 0 && closets[@"pagination"] && [closets[@"tags"] count] == 1,
+          "keys, pagination and non-object arrays kept");
+}
+
 int main(void) {
     @autoreleasepool {
         TestCatalogue();
@@ -337,6 +382,8 @@ int main(void) {
         TestSkeleton();
         TestModes();
         TestCachePersistence();
+        TestBlocker();
+        TestPromoted();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

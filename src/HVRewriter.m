@@ -447,6 +447,49 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     return YES;
 }
 
+static BOOL HVIsPromotedCard(id node) {
+    if (!HVIsDict(node) || !HVLooksLikeListing(node)) return NO;
+    id p = ((NSDictionary *)node)[@"promoted"];
+    return [p respondsToSelector:@selector(boolValue)] && [p boolValue];
+}
+
+static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
+    if (depth > kHVMaxDepth) return 0;
+    NSUInteger removed = 0;
+    if ([node isKindOfClass:[NSMutableArray class]]) {
+        NSMutableArray *a = node;
+        for (NSInteger i = (NSInteger)a.count - 1; i >= 0; i--) {
+            id el = a[(NSUInteger)i];
+            if (HVIsPromotedCard(el) || (HVIsDict(el) && HVIsPromotedCard(((NSDictionary *)el)[@"entity"]))) {
+                [a removeObjectAtIndex:(NSUInteger)i];
+                removed++;
+            }
+        }
+    }
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) removed += HVDropPromoted(v, depth + 1);
+    } else if (HVIsDict(node)) {
+        for (id v in [(NSDictionary *)node allValues]) removed += HVDropPromoted(v, depth + 1);
+    }
+    return removed;
+}
+
+- (NSUInteger)dropPromotedListingsIn:(id)root {
+    return HVDropPromoted(root, 0);
+}
+
+- (NSUInteger)emptyTopLevelArraysIn:(id)root {
+    if (![root isKindOfClass:[NSMutableDictionary class]]) return 0;
+    NSUInteger removed = 0;
+    for (id v in [(NSDictionary *)root allValues]) {
+        if ([v isKindOfClass:[NSMutableArray class]] && [(NSArray *)v count] && HVIsDict([(NSArray *)v firstObject])) {
+            removed += [(NSArray *)v count];
+            [(NSMutableArray *)v removeAllObjects];
+        }
+    }
+    return removed;
+}
+
 - (NSUInteger)rewriteJSONObject:(id)object {
     return [self walk:object depth:0];
 }

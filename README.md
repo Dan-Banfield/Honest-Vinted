@@ -75,6 +75,15 @@ Inside the app's own binaries, the dylib redirects `SecItemAdd`, `SecItemCopyMat
 
 Vinted's iOS 26 "Liquid Glass" design is rolled out per account with the remote flag `ios_liquid_glass_design_prod`. The app's Info.plist opts out (`UIDesignRequiresCompatibility = YES`), but Vinted swizzles `NSBundle` to answer that key with the inverse of the flag. It caches the flag in `NSUserDefaults.standard` under the flag's own name and reads it once at launch. The dylib sets that cached value to `YES` at every launch, before the app reads it, so the new design is always on (iOS 26 or later only). Set `HonestVintedNoLiquidGlass` to leave the flag alone.
 
+## Ads, trackers and promoted listings
+
+* **Ads are blocked.** That covers AppLovin and the ad networks it pulls in (Vungle, InMobi, Mintegral, Verve/PubNative, Unity, Fyber, …), Google Mobile Ads and Rokt. Their requests fail as if the host didn't exist, which is what DNS ad-blockers do.
+* **Trackers are blocked:** mParticle, Braze, FullStory, Adjust, Firebase Analytics, Crashlytics, and Facebook app events (not Facebook login).
+* **Never blocked:** Vinted itself, DataDome and Incognia (Vinted's anti-fraud checks; blocking them can break sign-in or flag the account), OneTrust (consent) and `adj.st` deep links.
+* **Promoted listings are removed** from the home feed and search, and the promoted-wardrobes carousel is emptied. Favourites and members' wardrobes are left alone.
+* Settings: `HonestVintedAllowAds`, `HonestVintedAllowTrackers`, `HonestVintedShowPromoted`. Blocking works on the requests that go through the app's own network sessions; ads inside web views aren't covered.
+* Blocking Braze may also stop Vinted's marketing push notifications and in-app messages.
+
 ## Caveats
 
 * "Cheapest postage" is the lowest `final_price` among the delivery options the server returns for your account and address. It doesn't include optional extras such as Item Verification or Electronics Verification.

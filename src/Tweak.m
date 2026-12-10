@@ -17,6 +17,7 @@
 #import <os/log.h>
 #import "HVRewriter.h"
 #import "HVDiagnostics.h"
+#import "HVBlocker.h"
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
 static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
@@ -30,6 +31,23 @@ static os_log_t HVLog(void) {
 
 static BOOL HVDisabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedDisabled"];
+}
+
+static NSString *HVBlockedCategory(NSURL *url) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    return HVBlockCategory(url, [u boolForKey:@"HonestVintedAllowAds"], [u boolForKey:@"HonestVintedAllowTrackers"]);
+}
+
+static BOOL HVShowPromoted(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedShowPromoted"];
+}
+
+/// Feeds where promoted cards are dropped. Never favourites or a member's wardrobe.
+static BOOL HVPathDropsPromoted(NSString *path) {
+    path = path.lowercaseString;
+    if ([path containsString:@"favourite"] || [path containsString:@"wardrobe"] || [path containsString:@"/users/"]) return NO;
+    return [path containsString:@"homepage"] || [path containsString:@"catalog"] || [path containsString:@"search"] ||
+           [path containsString:@"feed"];
 }
 
 static BOOL HVIsVintedAPIHost(NSString *host) {
@@ -102,12 +120,17 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
     NSURL *url = request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return NO;
+    NSString *blocked = HVBlockedCategory(url);
+    if (blocked) {
+        HVDiagCount([NSString stringWithFormat:@"blocked %@s", blocked], url.host ?: @"?");
+        return YES;   // startLoading fails it at once
+    }
     NSString *method = request.HTTPMethod ?: @"GET";
     NSString *reason = nil;
     if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
     else if (![method isEqualToString:@"GET"]) reason = @"method";
     else if (!HVPathLooksRelevant(url.path ?: @"")) reason = @"path";
-    else if (HVDisabled()) reason = @"disabled";
+    else if (HVDisabled() && HVShowPromoted()) reason = @"disabled";
     HVDiagSawRequest(request, reason == nil, reason);
     return reason == nil;
 }
@@ -392,6 +415,12 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 }
 
 - (void)startLoading {
+    if (HVBlockedCategory(self.request.URL)) {
+        NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotFindHost
+                                       userInfo:@{NSURLErrorFailingURLErrorKey: self.request.URL ?: [NSNull null]}];
+        [self.client URLProtocol:self didFailWithError:err];
+        return;
+    }
     NSMutableURLRequest *req = [self.request mutableCopy];
     [NSURLProtocol setProperty:@YES forKey:kHVHandledKey inRequest:req];
 
@@ -457,18 +486,29 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         HVDiagIncrement(@"jsonResponses");
         HVLearnFromAppPricingCall(http, root);
 
+        // Promoted listings / wardrobes out first, so nothing is looked up for them.
+        NSUInteger dropped = 0;
+        if (!HVShowPromoted()) {
+            NSString *path = http.URL.path ?: @"";
+            if ([path.lowercaseString containsString:@"promoted_closets"]) dropped = [rw emptyTopLevelArraysIn:root];
+            else if (HVPathDropsPromoted(path)) dropped = [rw dropPromotedListingsIn:root];
+            if (dropped) HVDiagCount(@"promotedDropped", [NSString stringWithFormat:@"%lu", (unsigned long)dropped]);
+        }
+        BOOL rewriteOn = !HVDisabled();
+
         void (^rewriteAndFinish)(NSString *) = ^(NSString *prefix) {
-            NSUInteger n = [rw rewriteJSONObject:root];
+            NSUInteger n = rewriteOn ? [rw rewriteJSONObject:root] : 0;
             if (n == 0 && data.length > 8000) {
                 // Big response with no recognised listings: keep its structure for the report.
                 NSString *key = [@"unrecognised " stringByAppendingString:http.URL.path ?: @"?"];
                 HVDiagSetSample(key, [HVRewriter skeletonOfJSON:root maxLength:5000]);
             }
-            NSData *out = n ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
-            finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu", prefix ?: @"", (unsigned long)n]);
+            NSData *out = (n || dropped) ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
+            finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu%@", prefix ?: @"", (unsigned long)n,
+                                 dropped ? [NSString stringWithFormat:@" · dropped %lu promoted", (unsigned long)dropped] : @""]);
         };
 
-        NSArray *missing = [rw listingsMissingShippingIn:root];
+        NSArray *missing = rewriteOn ? [rw listingsMissingShippingIn:root] : @[];
         if (missing.count && HVFallbackAllowed()) {
             HVFetchShipping(missing, sent, ^{
                 rewriteAndFinish([NSString stringWithFormat:@"lookup %lu · ", (unsigned long)missing.count]);

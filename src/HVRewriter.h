@@ -56,6 +56,15 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// wrapped) for `itemId` and caches its cheapest postage. Returns YES if found.
 - (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId;
 
+/// Removes promoted listing cards (`"promoted": true/1`) from every array in `root`,
+/// including homepage layout blocks whose `entity` is a promoted card. Returns how
+/// many were removed.
+- (NSUInteger)dropPromotedListingsIn:(id)root;
+
+/// Empties every top-level array of objects in `root` (keys and pagination kept).
+/// Used for the promoted-wardrobes carousel. Returns how many elements were removed.
+- (NSUInteger)emptyTopLevelArraysIn:(id)root;
+
 /// Compact structure of a JSON value (keys, first array element, short values).
 + (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;
 

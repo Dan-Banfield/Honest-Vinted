@@ -1,6 +1,6 @@
 NAME        := HonestVinted
 BUILD       := build
-SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m
+SOURCES     := src/Tweak.m src/HVRewriter.m src/SideloadFixes.m src/HVDiagnostics.m src/KeychainFix.m src/HVBlocker.m
 BUILD_TAG   := $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 MIN_IOS     := 15.0
 
@@ -36,9 +36,9 @@ $(BUILD)/$(NAME)-debug.dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h
 test: $(BUILD)/rewriter-tests
 	./$(BUILD)/rewriter-tests
 
-$(BUILD)/rewriter-tests: tests/RewriterTests.m src/HVRewriter.m src/HVRewriter.h
+$(BUILD)/rewriter-tests: tests/RewriterTests.m src/HVRewriter.m src/HVRewriter.h src/HVBlocker.m src/HVBlocker.h
 	@mkdir -p $(BUILD)
-	xcrun clang -fobjc-arc -O1 -g $(WARN) -framework Foundation -o $@ tests/RewriterTests.m src/HVRewriter.m
+	xcrun clang -fobjc-arc -O1 -g $(WARN) -framework Foundation -o $@ tests/RewriterTests.m src/HVRewriter.m src/HVBlocker.m
 
 clean:
 	rm -rf $(BUILD)
