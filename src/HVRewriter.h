@@ -24,6 +24,12 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Default HVRewriteModeMinimal.
 @property (atomic, assign) HVRewriteMode mode;
 
+/// YES (default): the card's grey line keeps the original item price (`price`,
+/// `pricing.order_price`/`offer_price`/`original_asking_price`) and only the blue
+/// "incl." line (`total_item_price`, `pricing.total_price`) shows the total.
+/// NO: the total goes into both.
+@property (atomic, assign) BOOL keepItemPrice;
+
 /// How long a looked-up postage price is trusted (default 6 h).
 @property (atomic, assign) NSTimeInterval cacheMaxAge;
 
@@ -55,6 +61,25 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Takes a response of the pricing service (an ItemPricing object, possibly
 /// wrapped) for `itemId` and caches its cheapest postage. Returns YES if found.
 - (BOOL)rememberPricingResponse:(id)json forItem:(NSString *)itemId;
+
+/// Removes promoted listing cards (`"promoted": true/1`) from every array in `root`,
+/// including homepage layout blocks whose `entity` is a promoted card. Returns how
+/// many were removed.
+- (NSUInteger)dropPromotedListingsIn:(id)root;
+
+/// Empties every top-level array of objects in `root` (keys and pagination kept).
+/// Used for the promoted-wardrobes carousel. Returns how many elements were removed.
+- (NSUInteger)emptyTopLevelArraysIn:(id)root;
+
+/// For on-screen text shaped like "<price> incl." (e.g. "£7.70 incl.", optionally
+/// followed by spaces or an attachment character for the ⓘ icon): the range of
+/// "incl."/"incl". {NSNotFound, 0} for anything else.
++ (NSRange)inclRangeInPriceText:(NSString *)text;
+
+/// Like inclRangeInPriceText:, but only when the price in `text` is a total this
+/// rewriter wrote into a card, so "incl." can honestly become "total".
+/// {NSNotFound, 0} otherwise.
+- (NSRange)totalLabelRangeInPriceText:(NSString *)text;
 
 /// Compact structure of a JSON value (keys, first array element, short values).
 + (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;

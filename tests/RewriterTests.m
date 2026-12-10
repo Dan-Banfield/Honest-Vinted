@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import "../src/HVRewriter.h"
+#import "../src/HVBlocker.h"
 
 static int gFailures = 0;
 static int gChecks = 0;
@@ -98,6 +99,33 @@ static void TestOfferPriceUsedWhenLower(void) {
     // 4.00 + 0.90 + 2.00
     CHECK([Amount(item[@"price"]) isEqualToString:@"6.9"], "offer price total = %s", Amount(item[@"price"]).UTF8String);
     CHECK(item[@"pricing"][@"offer_price"] == [NSNull null], "offer_price nulled");
+}
+
+static void TestOfferUsesServerTotal(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // Asking 5.00 (fee 0.90 on that), accepted offer 4.00, server total 4.80 = offer + its own fee.
+    NSString *extra = [NSString stringWithFormat:@",\"offer_price\":%@", Money(@"4.00")];
+    NSString *listing = [Listing(@"103", @"5.00", @"0.90", @"2.00", @"{}", extra)
+        stringByReplacingOccurrencesOfString:@"\"total_price\":{\"amount\":\"999\""
+                                  withString:@"\"total_price\":{\"amount\":\"4.80\""];
+    NSDictionary *item = RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}", listing], NULL)[@"items"][0];
+    // 4.80 + 2.00, not 4.00 + 0.90 + 2.00
+    CHECK([Amount(item[@"total_item_price"]) isEqualToString:@"6.8"], "offer total from server = %s",
+          Amount(item[@"total_item_price"]).UTF8String);
+}
+
+static void TestFullModeKeepsOfferWithKeepItemPrice(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeFull;
+    rw.keepItemPrice = YES;
+    NSString *extra = [NSString stringWithFormat:@",\"offer_price\":%@", Money(@"4.00")];
+    NSDictionary *item = RoundTrip([NSString stringWithFormat:@"{\"items\":[%@]}",
+                                    Listing(@"104", @"5.00", @"0.90", @"2.00", @"{}", extra)], NULL)[@"items"][0];
+    CHECK([Amount(item[@"pricing"][@"offer_price"]) isEqualToString:@"4.00"], "grey line keeps the accepted offer");
+    CHECK([Amount(item[@"price"]) isEqualToString:@"5.00"], "price kept");
+    rw.keepItemPrice = NO;
 }
 
 static void TestHomepageVertical(void) {
@@ -322,10 +350,109 @@ static void TestCachePersistence(void) {
     rw.cacheMaxAge = 6 * 3600;
 }
 
+static NSString *Cat(NSString *u) { return HVBlockCategory([NSURL URLWithString:u], NO, NO); }
+
+static void TestBlocker(void) {
+    CHECK([Cat(@"https://ms.applovin.com/x") isEqualToString:@"ad"], "applovin blocked");
+    CHECK([Cat(@"https://apps.rokt.com/x") isEqualToString:@"ad"], "rokt blocked");
+    CHECK([Cat(@"https://googleads.g.doubleclick.net/x") isEqualToString:@"ad"], "doubleclick blocked");
+    CHECK([Cat(@"https://identity.us2.mparticle.com/x") isEqualToString:@"tracker"], "mparticle blocked");
+    CHECK([Cat(@"https://sdk.fra-01.braze.eu/x") isEqualToString:@"tracker"], "braze blocked");
+    CHECK([Cat(@"https://region1.app-analytics-services.com/x") isEqualToString:@"tracker"], "firebase analytics blocked");
+    CHECK([Cat(@"https://ep2.facebook.com/x") isEqualToString:@"tracker"], "fb events host blocked");
+    CHECK([Cat(@"https://graph.facebook.com/v19.0/123/activities") isEqualToString:@"tracker"], "fb app events blocked");
+    CHECK(Cat(@"https://graph.facebook.com/v19.0/me") == nil, "fb login allowed");
+    CHECK(Cat(@"https://api.edge.vinted.com/homepage/homepage") == nil, "vinted allowed");
+    CHECK(Cat(@"https://api-sdk.datadome.co/x") == nil, "datadome allowed");
+    CHECK(Cat(@"https://geo.captcha-delivery.com/x") == nil, "captcha allowed");
+    CHECK(Cat(@"https://service2.us.incognia.com/x") == nil, "incognia allowed");
+    CHECK(Cat(@"https://mobile-data.onetrust.io/x") == nil, "onetrust allowed");
+    CHECK(Cat(@"https://4uwb.adj.st/x") == nil, "deep links allowed");
+    CHECK(Cat(@"https://notapplovin.com/x") == nil, "suffix match is on a dot boundary");
+    CHECK(HVBlockCategory([NSURL URLWithString:@"https://ms.applovin.com/x"], YES, NO) == nil, "ads can be allowed");
+    CHECK(HVBlockCategory([NSURL URLWithString:@"https://sdk.fra-01.braze.eu/x"], NO, YES) == nil, "trackers can be allowed");
+}
+
+static void TestPromoted(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    NSString *json = [NSString stringWithFormat:
+        @"{\"blocks\":[{\"type\":\"item\",\"entity\":{\"id\":\"1\",\"promoted\":1,\"price\":%@,\"item_box\":{}}},"
+         "{\"type\":\"item\",\"entity\":{\"id\":\"2\",\"promoted\":0,\"price\":%@,\"item_box\":{}}},"
+         "{\"type\":\"header\",\"entity\":{\"title\":\"Hi\",\"promoted\":true}}],"
+         "\"items\":[{\"id\":3,\"promoted\":true,\"price\":%@,\"content_source\":\"search\"},"
+         "{\"id\":4,\"promoted\":false,\"price\":%@,\"content_source\":\"search\"}],\"pagination\":{\"page\":1}}",
+        Money(@"1"), Money(@"2"), Money(@"3"), Money(@"4")];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw dropPromotedListingsIn:root] == 2, "two promoted cards dropped");
+    CHECK([root[@"blocks"] count] == 2 && [root[@"blocks"][0][@"entity"][@"id"] isEqualToString:@"2"], "homepage block dropped");
+    CHECK([root[@"blocks"][1][@"type"] isEqualToString:@"header"], "non-card blocks kept even if marked promoted");
+    CHECK([root[@"items"] count] == 1 && [root[@"items"][0][@"id"] intValue] == 4, "catalogue item dropped");
+
+    NSMutableDictionary *closets = [rw mutableJSONFromData:[@"{\"promoted_closets\":[{\"id\":1},{\"id\":2}],\"pagination\":{\"page\":1},\"tags\":[\"a\"]}" dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw emptyTopLevelArraysIn:closets] == 2, "promoted closets emptied");
+    CHECK([closets[@"promoted_closets"] count] == 0 && closets[@"pagination"] && [closets[@"tags"] count] == 1,
+          "keys, pagination and non-object arrays kept");
+}
+
+static void TestKeepItemPrice(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeMinimal;
+    rw.keepItemPrice = YES;
+    NSString *json = [NSString stringWithFormat:@"{\"items\":[%@]}", Listing(@"1301", @"5.00", @"0.95", @"1.75", @"{}", nil)];
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "split rewrites");
+    NSDictionary *it = root[@"items"][0];
+    CHECK([Amount(it[@"price"]) isEqualToString:@"5.00"], "grey line keeps item price");
+    CHECK([Amount(it[@"pricing"][@"order_price"]) isEqualToString:@"5.00"], "order_price kept");
+    CHECK([Amount(it[@"total_item_price"]) isEqualToString:@"7.7"], "blue line = total (%s)", Amount(it[@"total_item_price"]).UTF8String);
+    CHECK([Amount(it[@"pricing"][@"total_price"]) isEqualToString:@"7.7"], "pricing.total_price = total");
+    rw.keepItemPrice = NO;
+}
+
+static BOOL Incl(NSString *s) { return [HVRewriter inclRangeInPriceText:s].location != NSNotFound; }
+
+static void TestInclText(void) {
+    NSString *t = @"£7.70 incl.";
+    NSRange r = [HVRewriter inclRangeInPriceText:t];
+    CHECK(r.location != NSNotFound && [[t stringByReplacingCharactersInRange:r withString:@"total"] isEqualToString:@"£7.70 total"],
+          "price label relabelled");
+    CHECK(Incl(@"£286.89 incl."), "bigger price");
+    CHECK(Incl(@"£1,286.89 incl. \uFFFC"), "with info-icon attachment");
+    CHECK(Incl(@"7,70 € incl."), "currency after amount");
+    CHECK(Incl(@"GBP 7.70 incl"), "currency code, no dot");
+    CHECK(!Incl(@"Prices incl. VAT"), "sentences untouched");
+    CHECK(!Incl(@"incl. £0.95 fee"), "incl first untouched");
+    CHECK(!Incl(@"£7.70"), "plain price untouched");
+    CHECK(!Incl(@"£7.70 incl. Buyer Protection fee"), "longer text untouched");
+}
+
+static BOOL Total(NSString *s) { return [[HVRewriter shared] totalLabelRangeInPriceText:s].location != NSNotFound; }
+
+static void TestTotalLabelOnlyForRewrittenAmounts(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    rw.mode = HVRewriteModeMinimal;
+    // 1234.50 + 0.95 + 2.00 = 1237.45 and 5.00 + 0.95 + 1.75 = 7.70
+    RoundTrip([NSString stringWithFormat:@"{\"items\":[%@,%@]}",
+               Listing(@"1401", @"1234.50", @"0.95", @"2.00", @"{}", nil),
+               Listing(@"1402", @"5.00", @"0.95", @"1.75", @"{}", nil)], NULL);
+    CHECK(Total(@"£7.70 incl."), "rewritten total relabelled");
+    CHECK(Total(@"7,70 € incl."), "comma decimal");
+    CHECK(Total(@"£1,237.45 incl. \uFFFC"), "grouping separator");
+    CHECK(Total(@"1.237,45 € incl."), "continental grouping");
+    CHECK(!Total(@"£5.95 incl."), "item + buyer protection only keeps incl.");
+    CHECK(!Total(@"£7.71 incl."), "other amount keeps incl.");
+    CHECK(!Total(@"£7.70"), "no incl, nothing to change");
+}
+
 int main(void) {
     @autoreleasepool {
+        [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
         TestCatalogue();
         TestOfferPriceUsedWhenLower();
+        TestOfferUsesServerTotal();
+        TestFullModeKeepsOfferWithKeepItemPrice();
         TestHomepageVertical();
         TestCacheForListsWithoutShipping();
         TestItemDetailsUntouched();
@@ -337,6 +464,11 @@ int main(void) {
         TestSkeleton();
         TestModes();
         TestCachePersistence();
+        TestBlocker();
+        TestPromoted();
+        TestKeepItemPrice();
+        TestInclText();
+        TestTotalLabelOnlyForRewrittenAmounts();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

@@ -336,7 +336,7 @@ static void HVDismissAlertWindow(void) {
         HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Hide badge" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        gBadgeWindow.hidden = YES;
+        HVDiagSetBadgeVisible(NO);   // saved, so the menu switch and the next launch agree
         HVDismissAlertWindow();
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
@@ -364,18 +364,49 @@ static void HVShowBadge(void) {
     gBadgeWindow = w;
 }
 
+/// Debug build: badge unless hidden. Normal build: only when turned on in the menu.
+static BOOL HVDiagWantsBadge(void) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+#if HV_BADGE
+    return ![u boolForKey:@"HonestVintedHideBadge"];
+#else
+    return [u boolForKey:@"HonestVintedShowBadge"];
+#endif
+}
+
+void HVDiagSetBadgeVisible(BOOL visible) {
+    NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+#if HV_BADGE
+    [u setBool:!visible forKey:@"HonestVintedHideBadge"];
+#else
+    [u setBool:visible forKey:@"HonestVintedShowBadge"];
+#endif
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (visible) {
+            if (gBadgeWindow) gBadgeWindow.hidden = NO;
+            else HVShowBadge();
+        } else {
+            gBadgeWindow.hidden = YES;
+        }
+    });
+}
+
+BOOL HVDiagBadgeVisible(void) {
+    return HVDiagWantsBadge();
+}
+
+NSString *HVDiagCurrentReport(void) {
+    return HVDiagReport(gStatsProvider ? gStatsProvider() : nil);
+}
+
 void HVDiagInstallOverlay(NSDictionary *_Nullable (^statsProvider)(void)) {
     HVDiagSetup();
     gStatsProvider = [statsProvider copy];
-#if !HV_BADGE
-    return;   // release build: no on-screen badge (build with `make dylib-debug` for it)
-#endif
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"HonestVintedHideBadge"]) return;
     static BOOL shown = NO;
     [NSNotificationCenter.defaultCenter
         addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
-        if (shown) return;
+        if (shown || !HVDiagWantsBadge()) return;
         shown = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             HVShowBadge();

@@ -17,6 +17,7 @@
 #import <os/log.h>
 #import "HVRewriter.h"
 #import "HVDiagnostics.h"
+#import "HVBlocker.h"
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
 static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
@@ -30,6 +31,29 @@ static os_log_t HVLog(void) {
 
 static BOOL HVDisabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedDisabled"];
+}
+
+static NSString *HVBlockedCategory(NSURL *url) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    return HVBlockCategory(url, [u boolForKey:@"HonestVintedAllowAds"], [u boolForKey:@"HonestVintedAllowTrackers"]);
+}
+
+static BOOL HVShowPromoted(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedShowPromoted"];
+}
+
+/// Feeds where promoted cards are dropped. Never favourites or a member's wardrobe.
+static BOOL HVPathDropsPromoted(NSString *path) {
+    path = path.lowercaseString;
+    if ([path containsString:@"favourite"] || [path containsString:@"wardrobe"] || [path containsString:@"/users/"]) return NO;
+    return [path containsString:@"homepage"] || [path containsString:@"catalog"] || [path containsString:@"search"] ||
+           [path containsString:@"feed"];
+}
+
+/// The app's translations download (localisation-assets.vinted.com/bundles/ios/<lang>.json).
+static BOOL HVIsTranslationsRequest(NSURL *url) {
+    return [url.host.lowercaseString hasPrefix:@"localisation-assets.vinted."] &&
+           [url.path.lowercaseString hasSuffix:@".json"];
 }
 
 static BOOL HVIsVintedAPIHost(NSString *host) {
@@ -102,12 +126,21 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
     NSURL *url = request.URL;
     NSString *scheme = url.scheme.lowercaseString;
     if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return NO;
+    NSString *blocked = HVBlockedCategory(url);
+    if (blocked) {
+        HVDiagCount([NSString stringWithFormat:@"blocked %@s", blocked], url.host ?: @"?");
+        return YES;   // startLoading fails it at once
+    }
     NSString *method = request.HTTPMethod ?: @"GET";
+    if (HVIsTranslationsRequest(url) && [method isEqualToString:@"GET"]) {
+        HVDiagSawRequest(request, YES, @"");
+        return YES;
+    }
     NSString *reason = nil;
     if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
     else if (![method isEqualToString:@"GET"]) reason = @"method";
     else if (!HVPathLooksRelevant(url.path ?: @"")) reason = @"path";
-    else if (HVDisabled()) reason = @"disabled";
+    else if (HVDisabled() && HVShowPromoted()) reason = @"disabled";
     HVDiagSawRequest(request, reason == nil, reason);
     return reason == nil;
 }
@@ -129,7 +162,7 @@ static NSDate *gHVFallbackBlockedUntil;
 static NSUInteger gHVFallbackConsecutiveFailures;
 static NSUInteger gHVItemServicesFailures;
 static NSUInteger gHVItemServicesSuccesses;
-static NSMutableSet<NSString *> *gHVFallbackTried;
+static NSMutableDictionary<NSString *, NSDate *> *gHVFallbackTried;   // item id -> when it was looked up
 static NSLock *gHVFallbackLock;
 static NSUInteger gHVInFlight;
 static NSMutableArray *gHVQueue;
@@ -172,10 +205,26 @@ static void HVSaveShippingCacheSoon(void) {
     });
 }
 
+static void HVFallbackSetup(void);
+
+/// Forgets every looked-up postage price (memory and disk). Used by the menu.
+void HVClearPostageCache(void) {
+    HVFallbackSetup();
+    [[HVRewriter shared] clearShippingCache];
+    [gHVFallbackLock lock];
+    [gHVFallbackTried removeAllObjects];
+    gHVFallbackBlockedUntil = nil;
+    gHVFallbackConsecutiveFailures = 0;
+    gHVItemServicesFailures = 0;
+    gHVItemServicesSuccesses = 0;
+    [gHVFallbackLock unlock];
+    [[NSFileManager defaultManager] removeItemAtURL:HVShippingCacheURL() error:nil];
+}
+
 static void HVFallbackSetup(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gHVFallbackTried = [NSMutableSet new];
+        gHVFallbackTried = [NSMutableDictionary new];
         gHVFallbackLock = [NSLock new];
         gHVQueue = [NSMutableArray new];
     });
@@ -260,7 +309,14 @@ static NSURLRequest *HVOrderServicesRequest(NSURLRequest *original, NSDictionary
     return r;
 }
 
-typedef NS_ENUM(NSInteger, HVLookupResult) { HVLookupFound, HVLookupNoPostage, HVLookupFailed, HVLookupBlocked };
+typedef NS_ENUM(NSInteger, HVLookupResult) {
+    HVLookupFound,         // 2xx with postage
+    HVLookupNoPostage,     // 2xx without postage: the service works, the item has none
+    HVLookupFailed,        // the server answered with an error status
+    HVLookupBlocked,       // 401 / 403 / 429
+    HVLookupNetworkError,  // no answer (offline, timeout ...): says nothing about the endpoint
+    HVLookupNotAttempted,  // no request could be made (no order value for the POST)
+};
 
 /// One HTTP lookup; reports the outcome through `done`.
 static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemId, void (^done)(HVLookupResult)) {
@@ -270,7 +326,7 @@ static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemI
         NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         if (error) {
             HVDiagCount([label stringByAppendingString:@"Errors"], error.localizedDescription ?: @"error");
-            done(HVLookupFailed);
+            done(HVLookupNetworkError);
             return;
         }
         HVDiagCount([label stringByAppendingString:@"HTTP"], [NSString stringWithFormat:@"%ld", (long)status]);
@@ -300,28 +356,32 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
     void (^record)(HVLookupResult) = ^(HVLookupResult r) {
         [gHVFallbackLock lock];
         if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:120]; // back off 2 min
-        // Not answered: let a later page load try this item again.
-        if (r == HVLookupFailed || r == HVLookupBlocked) [gHVFallbackTried removeObject:itemId];
-        gHVFallbackConsecutiveFailures = (r == HVLookupFound) ? 0 : gHVFallbackConsecutiveFailures + 1;
+        // No usable answer: let a later page load try this item again.
+        if (r != HVLookupFound && r != HVLookupNoPostage) [gHVFallbackTried removeObjectForKey:itemId];
+        // Only error answers from the server count towards giving up. An item without
+        // postage is a valid answer, and a lost connection says nothing about the service.
+        if (r == HVLookupFound) gHVFallbackConsecutiveFailures = 0;
+        else if (r == HVLookupFailed || r == HVLookupBlocked) gHVFallbackConsecutiveFailures++;
         if (gHVFallbackConsecutiveFailures >= 12) gHVFallbackBlockedUntil = [NSDate distantFuture];  // give up this run
         [gHVFallbackLock unlock];
         done();
     };
-    void (^orderServices)(void) = ^{
-        if (!item[@"orderValue"]) { record(HVLookupFailed); return; }
+    // `unavailable`: what to report when the POST cannot be made for this item.
+    void (^orderServices)(HVLookupResult) = ^(HVLookupResult unavailable) {
+        if (!item[@"orderValue"]) { record(unavailable); return; }
         HVLookupOnce(HVOrderServicesRequest(original, item), @"orderServices", itemId, record);
     };
     [gHVFallbackLock lock];
     BOOL itemServicesBroken = gHVItemServicesSuccesses == 0 && gHVItemServicesFailures >= 5;
     [gHVFallbackLock unlock];
-    if (itemServicesBroken) { orderServices(); return; }
+    if (itemServicesBroken) { orderServices(HVLookupNotAttempted); return; }
 
     HVLookupOnce(HVItemServicesRequest(original, itemId), @"itemServices", itemId, ^(HVLookupResult r) {
         [gHVFallbackLock lock];
-        if (r == HVLookupFound) gHVItemServicesSuccesses++;
-        else if (r == HVLookupFailed) gHVItemServicesFailures++;
+        if (r == HVLookupFound || r == HVLookupNoPostage) gHVItemServicesSuccesses++;
+        else if (r == HVLookupFailed) gHVItemServicesFailures++;   // an HTTP error answer, not a lost connection
         [gHVFallbackLock unlock];
-        if (r == HVLookupFailed) orderServices();
+        if (r == HVLookupFailed) orderServices(HVLookupFailed);
         else record(r);
     });
 }
@@ -332,11 +392,21 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
 static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
     HVFallbackSetup();
     NSMutableArray *todo = [NSMutableArray new];
+    // A lookup is good for as long as the postage it cached: after that the item
+    // shows up as missing again and must be looked up again.
+    NSTimeInterval maxAge = [HVRewriter shared].cacheMaxAge;
+    NSDate *now = [NSDate date];
     [gHVFallbackLock lock];
+    if (gHVFallbackTried.count > 5000) {
+        for (NSString *key in [gHVFallbackTried allKeys]) {
+            if ([now timeIntervalSinceDate:gHVFallbackTried[key]] >= maxAge) [gHVFallbackTried removeObjectForKey:key];
+        }
+    }
     for (NSDictionary *item in items) {
         if (todo.count >= kHVMaxLookupsPerResponse) break;
-        if ([gHVFallbackTried containsObject:item[@"id"]]) continue;
-        [gHVFallbackTried addObject:item[@"id"]];
+        NSDate *tried = gHVFallbackTried[item[@"id"]];
+        if (tried && [now timeIntervalSinceDate:tried] < maxAge) continue;
+        gHVFallbackTried[item[@"id"]] = now;
         [todo addObject:item];
     }
     [gHVFallbackLock unlock];
@@ -357,7 +427,7 @@ static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *origin
         HVLimited(^(void (^slotDone)(void)) {
             if (!HVFallbackAllowed()) {
                 [gHVFallbackLock lock];
-                [gHVFallbackTried removeObject:item[@"id"]]; // not attempted: try again later
+                [gHVFallbackTried removeObjectForKey:item[@"id"]]; // not attempted: try again later
                 [gHVFallbackLock unlock];
                 slotDone();
                 dispatch_group_leave(group);
@@ -392,8 +462,24 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 }
 
 - (void)startLoading {
+    if (HVBlockedCategory(self.request.URL)) {
+        NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotFindHost
+                                       userInfo:@{NSURLErrorFailingURLErrorKey: self.request.URL ?: [NSNull null]}];
+        [self.client URLProtocol:self didFailWithError:err];
+        return;
+    }
     NSMutableURLRequest *req = [self.request mutableCopy];
     [NSURLProtocol setProperty:@YES forKey:kHVHandledKey inRequest:req];
+    BOOL translations = HVIsTranslationsRequest(req.URL);
+    if (translations) {
+        // Always fetch a full copy: a 304 would keep whatever the app cached before,
+        // including a copy an older build of this dylib relabelled for every card.
+        // The bundle itself is passed through unchanged: "incl." -> "total" is done
+        // per label (HVLabels.m), only for prices that really are totals.
+        [req setValue:nil forHTTPHeaderField:@"If-None-Match"];
+        [req setValue:nil forHTTPHeaderField:@"If-Modified-Since"];
+        req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    }
 
     NSDictionary *extra = HVAdditionalHeadersForTask(self.task);
     [extra enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
@@ -444,6 +530,10 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 
         if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+        if (translations) {
+            finish(data, @"translations passthrough");
+            return;
+        }
         NSString *type = [http valueForHTTPHeaderField:@"Content-Type"].lowercaseString ?: @"";
         if (http.statusCode < 200 || http.statusCode >= 300 || ![type containsString:@"json"] || !data.length) {
             finish(data, @"passthrough");
@@ -452,23 +542,35 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         HVRewriter *rw = [HVRewriter shared];
         NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:@"HonestVintedMode"];
         rw.mode = (mode >= HVRewriteModeMinimal && mode <= HVRewriteModeFull) ? (HVRewriteMode)mode : HVRewriteModeMinimal;
+        rw.keepItemPrice = ![[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedTotalEverywhere"];
         id root = [rw mutableJSONFromData:data];
         if (!root) { finish(data, @"unparsable"); return; }
         HVDiagIncrement(@"jsonResponses");
         HVLearnFromAppPricingCall(http, root);
 
+        // Promoted listings / wardrobes out first, so nothing is looked up for them.
+        NSUInteger dropped = 0;
+        if (!HVShowPromoted()) {
+            NSString *path = http.URL.path ?: @"";
+            if ([path.lowercaseString containsString:@"promoted_closets"]) dropped = [rw emptyTopLevelArraysIn:root];
+            else if (HVPathDropsPromoted(path)) dropped = [rw dropPromotedListingsIn:root];
+            if (dropped) HVDiagCount(@"promotedDropped", [NSString stringWithFormat:@"%lu", (unsigned long)dropped]);
+        }
+        BOOL rewriteOn = !HVDisabled();
+
         void (^rewriteAndFinish)(NSString *) = ^(NSString *prefix) {
-            NSUInteger n = [rw rewriteJSONObject:root];
+            NSUInteger n = rewriteOn ? [rw rewriteJSONObject:root] : 0;
             if (n == 0 && data.length > 8000) {
                 // Big response with no recognised listings: keep its structure for the report.
                 NSString *key = [@"unrecognised " stringByAppendingString:http.URL.path ?: @"?"];
                 HVDiagSetSample(key, [HVRewriter skeletonOfJSON:root maxLength:5000]);
             }
-            NSData *out = n ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
-            finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu", prefix ?: @"", (unsigned long)n]);
+            NSData *out = (n || dropped) ? [NSJSONSerialization dataWithJSONObject:root options:0 error:nil] : nil;
+            finish(out ?: data, [NSString stringWithFormat:@"%@rewrote %lu%@", prefix ?: @"", (unsigned long)n,
+                                 dropped ? [NSString stringWithFormat:@" · dropped %lu promoted", (unsigned long)dropped] : @""]);
         };
 
-        NSArray *missing = [rw listingsMissingShippingIn:root];
+        NSArray *missing = rewriteOn ? [rw listingsMissingShippingIn:root] : @[];
         if (missing.count && HVFallbackAllowed()) {
             HVFetchShipping(missing, sent, ^{
                 rewriteAndFinish([NSString stringWithFormat:@"lookup %lu · ", (unsigned long)missing.count]);
@@ -523,6 +625,8 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 void HVInstallSideloadFixes(void);
 void HVInstallKeychainFix(void);
 void HVInstallAppGroupFix(void);
+void HVInstallMenu(void);
+void HVInstallLabelFix(void);
 
 /// Returns `cfg` (or a copy of it) with HVURLProtocol first in protocolClasses.
 /// Background sessions do not support custom protocols, so they are left alone.
@@ -565,8 +669,23 @@ static void HVHookSessionFactories(void) {
     }
 }
 
+/// Liquid Glass: Vinted gates its iOS 26 design behind the remote flag
+/// "ios_liquid_glass_design_prod". The app caches the flag in
+/// NSUserDefaults.standard under that same key and, once at launch, answers
+/// -[NSBundle objectForInfoDictionaryKey:@"UIDesignRequiresCompatibility"] with
+/// its inverse (the Info.plist itself says YES). VintedUI's
+/// DesignAppearance.isLiquidGlassApplied is derived from that answer. The app then
+/// writes the account's live flag back for the next launch, so set it on every
+/// launch, before the app's code runs.
+static void HVForceLiquidGlass(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    if ([u boolForKey:@"HonestVintedNoLiquidGlass"]) return;
+    [u setBool:YES forKey:@"ios_liquid_glass_design_prod"];
+}
+
 __attribute__((constructor)) static void HVInit(void) {
     @autoreleasepool {
+        HVForceLiquidGlass();
         // Crash fixes first, and independent of the price feature.
         HVInstallSideloadFixes();
         @try {
@@ -582,6 +701,8 @@ __attribute__((constructor)) static void HVInit(void) {
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
             HVHookSessionFactories();                           // every other session
             HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });
+            HVInstallMenu();                                    // hold the Home tab
+            HVInstallLabelFix();                                // "incl." -> "total"
             os_log(HVLog(), "Honest Vinted loaded — feed prices include buyer protection + cheapest postage");
         } @catch (NSException *e) {
             os_log_error(HVLog(), "Honest Vinted failed to install: %{public}@", e.reason);

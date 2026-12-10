@@ -214,6 +214,7 @@ static NSString *HVListingCurrency(NSDictionary *d) {
     NSLock *_lock;
     NSMutableDictionary<NSString *, NSNumber *> *_stats;
     NSMutableDictionary<NSString *, NSString *> *_samples; // key signature -> JSON
+    NSMutableSet<NSString *> *_shownTotals; // HVFormat of every total written into a card
     BOOL _cacheDirty;
 }
 
@@ -296,7 +297,9 @@ static void HVSkeleton(id node, NSUInteger depth, NSMutableString *out, NSUInteg
         _lock = [NSLock new];
         _stats = [NSMutableDictionary new];
         _samples = [NSMutableDictionary new];
+        _shownTotals = [NSMutableSet new];
         _cacheMaxAge = 6 * 3600;
+        _keepItemPrice = YES;
     }
     return self;
 }
@@ -447,6 +450,66 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     return YES;
 }
 
+static BOOL HVIsPromotedCard(id node) {
+    if (!HVIsDict(node) || !HVLooksLikeListing(node)) return NO;
+    id p = ((NSDictionary *)node)[@"promoted"];
+    return [p respondsToSelector:@selector(boolValue)] && [p boolValue];
+}
+
+static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
+    if (depth > kHVMaxDepth) return 0;
+    NSUInteger removed = 0;
+    if ([node isKindOfClass:[NSMutableArray class]]) {
+        NSMutableArray *a = node;
+        for (NSInteger i = (NSInteger)a.count - 1; i >= 0; i--) {
+            id el = a[(NSUInteger)i];
+            if (HVIsPromotedCard(el) || (HVIsDict(el) && HVIsPromotedCard(((NSDictionary *)el)[@"entity"]))) {
+                [a removeObjectAtIndex:(NSUInteger)i];
+                removed++;
+            }
+        }
+    }
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)node) removed += HVDropPromoted(v, depth + 1);
+    } else if (HVIsDict(node)) {
+        for (id v in [(NSDictionary *)node allValues]) removed += HVDropPromoted(v, depth + 1);
+    }
+    return removed;
+}
+
+- (NSUInteger)dropPromotedListingsIn:(id)root {
+    return HVDropPromoted(root, 0);
+}
+
+- (NSUInteger)emptyTopLevelArraysIn:(id)root {
+    if (![root isKindOfClass:[NSMutableDictionary class]]) return 0;
+    NSUInteger removed = 0;
+    for (id v in [(NSDictionary *)root allValues]) {
+        if ([v isKindOfClass:[NSMutableArray class]] && [(NSArray *)v count] && HVIsDict([(NSArray *)v firstObject])) {
+            removed += [(NSArray *)v count];
+            [(NSMutableArray *)v removeAllObjects];
+        }
+    }
+    return removed;
+}
+
++ (NSRange)inclRangeInPriceText:(NSString *)text {
+    if (text.length < 6 || text.length > 40 || [text rangeOfString:@"incl"].location == NSNotFound) {
+        return NSMakeRange(NSNotFound, 0);
+    }
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // price part: digits / separators / currency symbols, optionally a 1–3 letter
+        // currency code; then "incl" or "incl."; then only spaces or U+FFFC.
+        re = [NSRegularExpression regularExpressionWithPattern:
+              @"^\\s*(?:[A-Z]{1,3}\\s?)?[^\\p{L}]*\\d[^\\p{L}]*?\\s?(incl\\.?)[\\s\\x{FFFC}]*$"
+                                                       options:0 error:nil];
+    });
+    NSTextCheckingResult *m = [re firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    return m ? [m rangeAtIndex:1] : NSMakeRange(NSNotFound, 0);
+}
+
 - (NSUInteger)rewriteJSONObject:(id)object {
     return [self walk:object depth:0];
 }
@@ -490,11 +553,36 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     // 1. Item price + buyer protection.
     NSDecimalNumber *itemAndProtection = nil;
     if (pricingUsable) {
-        NSDecimalNumber *item = HVMoney(HVGet(pricing, @"order_price"), currency);
-        item = HVMin(item, HVMoney(HVGet(pricing, @"offer_price"), currency));
+        NSDecimalNumber *order = HVMoney(HVGet(pricing, @"order_price"), currency);
+        NSDecimalNumber *offer = HVMoney(HVGet(pricing, @"offer_price"), currency);
+        NSDecimalNumber *item = HVMin(order, offer);
         id bpObj = HVGet(pricing, @"buyer_protection");
         NSDecimalNumber *bp = HVIsDict(bpObj) ? HVMoney(HVGet(((NSDictionary *)bpObj), @"final_price"), currency) : nil;
-        if (item && bp) itemAndProtection = [item decimalNumberByAdding:bp];
+        BOOL offerWins = order && offer && [offer compare:order] == NSOrderedAscending;
+        if (offerWins && bp) {
+            // Buyer protection is a share of the price paid, but buyer_protection is
+            // worked out on the asking price, so offer + bp is too high. Prefer a
+            // server total that already reflects the offer: more than the offer, and
+            // no more than offer + the asking-price fee.
+            NSDecimalNumber *ceiling = [offer decimalNumberByAdding:bp];
+            NSDecimalNumber *figures[] = {HVMoney(HVGet(pricing, @"total_price"), currency),
+                                          HVMoney(HVGet(d, @"total_item_price"), currency)};
+            for (size_t i = 0; i < sizeof figures / sizeof figures[0]; i++) {
+                NSDecimalNumber *figure = figures[i];
+                if (figure && [figure compare:offer] == NSOrderedDescending && [figure compare:ceiling] != NSOrderedDescending) {
+                    itemAndProtection = figure;
+                    [self bump:@"offerTotalsFromServer"];
+                    break;
+                }
+            }
+            if (!itemAndProtection) {
+                // No such figure: offer + the asking-price fee is an upper bound.
+                itemAndProtection = ceiling;
+                [self bump:@"offerTotalsUpperBound"];
+            }
+        } else if (item && bp) {
+            itemAndProtection = [item decimalNumberByAdding:bp];
+        }
     }
     if (!itemAndProtection) {
         // total_item_price is the server's "incl. Buyer Protection" figure
@@ -529,14 +617,19 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
     NSString *amount = HVFormat(total);
 
     // 3. Write the total into the prices the card can display.
+    //    Grey line: price / pricing.order_price. Blue "incl." line: total_item_price /
+    //    pricing.total_price.
     HVRewriteMode mode = self.mode;
-    HVSetAmount(d[@"price"], amount);
+    BOOL keep = self.keepItemPrice;
+    if (!keep) HVSetAmount(d[@"price"], amount);
     HVSetAmount(HVGet(d, @"total_item_price"), amount);
     NSMutableDictionary *p = [pricingObj isKindOfClass:[NSMutableDictionary class]] ? pricingObj : nil;
     if (p && mode != HVRewriteModePriceOnly) {
-        HVSetAmount(HVGet(p, @"order_price"), amount);
-        HVSetAmount(HVGet(p, @"offer_price"), amount);
-        HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+        if (!keep) {
+            HVSetAmount(HVGet(p, @"order_price"), amount);
+            HVSetAmount(HVGet(p, @"offer_price"), amount);
+            HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+        }
         HVSetAmount(HVGet(p, @"total_price"), amount);
     }
     if (mode == HVRewriteModeFull) {
@@ -544,15 +637,60 @@ static NSDictionary *HVFindPricing(id node, NSUInteger depth) {
         HVSetAmount(HVGet(d, @"service_fee"), @"0.00");
         HVRemove(d, @"discount");
         if (p) {
-            HVRemove(p, @"offer_price");
+            // With keepItemPrice the grey line must still show the accepted offer.
+            if (!keep) HVRemove(p, @"offer_price");
             HVZeroFee(HVGet(p, @"buyer_protection"));
             HVZeroFee(p[@"shipping"]);
         }
     }
 
     HVMark(d);
+    [_lock lock];
+    if (_shownTotals.count >= kHVMaxCacheEntries) [_shownTotals removeAllObjects];
+    [_shownTotals addObject:amount];
+    [_lock unlock];
     [self bump:@"listingsRewritten"];
     return YES;
+}
+
+/// The amount in on-screen price text ("£1,234.50", "7,70 €"), or nil. A last
+/// separator followed by one or two digits is the decimal point; any other
+/// separators are thousands grouping.
+static NSDecimalNumber *HVShownAmount(NSString *text) {
+    NSMutableString *digits = [NSMutableString new];
+    NSInteger decimalAt = -1;   // number of digits before the decimal point
+    NSUInteger digitsSinceSep = 0;
+    BOOL sawSep = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c >= '0' && c <= '9') {
+            [digits appendFormat:@"%C", c];
+            digitsSinceSep++;
+        } else if ((c == '.' || c == ',') && digits.length) {
+            sawSep = YES;
+            decimalAt = (NSInteger)digits.length;
+            digitsSinceSep = 0;
+        }
+    }
+    if (!digits.length) return nil;
+    NSString *number = digits;
+    if (sawSep && (digitsSinceSep == 1 || digitsSinceSep == 2)) {
+        number = [NSString stringWithFormat:@"%@.%@", [digits substringToIndex:(NSUInteger)decimalAt],
+                                            [digits substringFromIndex:(NSUInteger)decimalAt]];
+    }
+    return HVDecimal(number);
+}
+
+- (NSRange)totalLabelRangeInPriceText:(NSString *)text {
+    NSRange r = [HVRewriter inclRangeInPriceText:text];
+    if (r.location == NSNotFound) return r;
+    NSDecimalNumber *shown = HVShownAmount([text substringToIndex:r.location]);
+    if (!shown) return NSMakeRange(NSNotFound, 0);
+    NSString *key = HVFormat(shown);
+    [_lock lock];
+    BOOL ours = [_shownTotals containsObject:key];
+    [_lock unlock];
+    return ours ? r : NSMakeRange(NSNotFound, 0);
 }
 
 @end
