@@ -50,6 +50,12 @@ static BOOL HVPathDropsPromoted(NSString *path) {
            [path containsString:@"feed"];
 }
 
+/// The app's translations download (localisation-assets.vinted.com/bundles/ios/<lang>.json).
+static BOOL HVIsTranslationsRequest(NSURL *url) {
+    return [url.host.lowercaseString hasPrefix:@"localisation-assets.vinted."] &&
+           [url.path.lowercaseString hasSuffix:@".json"];
+}
+
 static BOOL HVIsVintedAPIHost(NSString *host) {
     host = host.lowercaseString;
     if (![host containsString:@"vinted"]) return NO;
@@ -126,6 +132,10 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
         return YES;   // startLoading fails it at once
     }
     NSString *method = request.HTTPMethod ?: @"GET";
+    if (HVIsTranslationsRequest(url) && [method isEqualToString:@"GET"]) {
+        HVDiagSawRequest(request, YES, nil);
+        return YES;
+    }
     NSString *reason = nil;
     if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
     else if (![method isEqualToString:@"GET"]) reason = @"method";
@@ -437,6 +447,14 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     }
     NSMutableURLRequest *req = [self.request mutableCopy];
     [NSURLProtocol setProperty:@YES forKey:kHVHandledKey inRequest:req];
+    BOOL translations = HVIsTranslationsRequest(req.URL);
+    if (translations) {
+        // Always fetch a full copy: a 304 would keep whatever the app cached before,
+        // so switching the label on or off would never take effect.
+        [req setValue:nil forHTTPHeaderField:@"If-None-Match"];
+        [req setValue:nil forHTTPHeaderField:@"If-Modified-Since"];
+        req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    }
 
     NSDictionary *extra = HVAdditionalHeadersForTask(self.task);
     [extra enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
@@ -487,6 +505,19 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 
         if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+        if (translations) {
+            if (http.statusCode < 200 || http.statusCode >= 300 || !data.length ||
+                [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedKeepInclLabel"]) {
+                finish(data, @"translations passthrough");
+                return;
+            }
+            id strings = [[HVRewriter shared] mutableJSONFromData:data];
+            NSUInteger changed = strings ? [[HVRewriter shared] relabelInclIn:strings] : 0;
+            HVDiagCount(@"inclLabelsRelabelled", [NSString stringWithFormat:@"%lu", (unsigned long)changed]);
+            NSData *out = changed ? [NSJSONSerialization dataWithJSONObject:strings options:0 error:nil] : nil;
+            finish(out ?: data, [NSString stringWithFormat:@"translations · relabelled %lu", (unsigned long)changed]);
+            return;
+        }
         NSString *type = [http valueForHTTPHeaderField:@"Content-Type"].lowercaseString ?: @"";
         if (http.statusCode < 200 || http.statusCode >= 300 || ![type containsString:@"json"] || !data.length) {
             finish(data, @"passthrough");

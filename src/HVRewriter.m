@@ -491,6 +491,55 @@ static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
     return removed;
 }
 
+static NSString *HVRelabel(NSString *s) {
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:@"\\bincl\\b\\.?" options:0 error:nil];
+    });
+    return [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"total"];
+}
+
+static NSUInteger HVRelabelNode(id node, BOOL inTarget, NSUInteger depth) {
+    if (depth > kHVMaxDepth) return 0;
+    NSUInteger n = 0;
+    if ([node isKindOfClass:[NSMutableDictionary class]]) {
+        static NSSet *keys;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            keys = [NSSet setWithArray:@[@"item_box_buyer_protection_fee_includes_title",
+                                         @"item_box_buyer_protection_fee_pro_includes_title"]];
+        });
+        NSMutableDictionary *d = node;
+        for (id k in [d allKeys]) {
+            BOOL target = inTarget || ([k isKindOfClass:[NSString class]] && [keys containsObject:k]);
+            id v = d[k];
+            if (target && [v isKindOfClass:[NSString class]]) {
+                NSString *r = HVRelabel(v);
+                if (![r isEqualToString:v]) { d[k] = r; n++; }
+            } else if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                n += HVRelabelNode(v, target, depth + 1);   // plural forms etc. stay inside the target key
+            }
+        }
+    } else if ([node isKindOfClass:[NSMutableArray class]]) {
+        NSMutableArray *a = node;
+        for (NSUInteger i = 0; i < a.count; i++) {
+            id v = a[i];
+            if (inTarget && [v isKindOfClass:[NSString class]]) {
+                NSString *r = HVRelabel(v);
+                if (![r isEqualToString:v]) { a[i] = r; n++; }
+            } else {
+                n += HVRelabelNode(v, inTarget, depth + 1);
+            }
+        }
+    }
+    return n;
+}
+
+- (NSUInteger)relabelInclIn:(id)root {
+    return HVRelabelNode(root, NO, 0);
+}
+
 - (NSUInteger)rewriteJSONObject:(id)object {
     return [self walk:object depth:0];
 }

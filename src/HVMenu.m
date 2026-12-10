@@ -136,6 +136,9 @@ static NSArray<HVSection *> *HVBuildSections(void) {
                 @"The grey line keeps the seller's price and the blue \"incl.\" line shows the full checkout total. "
                  "Turn off to show the total on both lines.",
                 @"HonestVintedTotalEverywhere", YES, NO),
+            HVToggle(@"Say \"total\" instead of \"incl.\"",
+                @"Changes the label after the blue price on each card from \"incl.\" to \"total\".",
+                @"HonestVintedKeepInclLabel", YES, YES),
             HVToggle(@"Look up missing postage",
                 @"The feed often leaves postage out. This asks Vinted for it, the same way the app does when you open an "
                  "item. Without it, only listings whose postage is already known are updated.",

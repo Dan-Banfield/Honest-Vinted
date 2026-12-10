@@ -71,6 +71,11 @@ typedef NS_ENUM(NSInteger, HVRewriteMode) {
 /// Used for the promoted-wardrobes carousel. Returns how many elements were removed.
 - (NSUInteger)emptyTopLevelArraysIn:(id)root;
 
+/// In a translations bundle, changes "incl." to "total" in the feed card's
+/// "<price> incl." strings (item_box_buyer_protection_fee[_pro]_includes_title).
+/// Placeholders are kept. Returns how many strings changed.
+- (NSUInteger)relabelInclIn:(id)root;
+
 /// Compact structure of a JSON value (keys, first array element, short values).
 + (NSString *)skeletonOfJSON:(id)json maxLength:(NSUInteger)maxLength;
 

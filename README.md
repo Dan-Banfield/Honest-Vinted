@@ -21,11 +21,15 @@ No more spotting a "steal" at £3 and finding it costs £6.50 at checkout.
 
 A card is only rewritten when the postage price is actually known. If a figure can't include postage, it's left alone rather than shown as a misleading "total".
 
+## "total" label
+
+The blue line's "incl." text comes from the translations the app downloads (`localisation-assets.vinted.com/bundles/ios/<lang>.json`, keys `item_box_buyer_protection_fee_includes_title` and its `_pro_` variant). The dylib changes "incl." to "total" in those two strings, keeping the price placeholder. Other languages are left as they are. It also strips caching headers from that download, so a change shows up after the next app restart. Set `HonestVintedKeepInclLabel` (or use the menu) to keep "incl.".
+
 ## Settings menu
 
 Hold the **Home** tab for about half a second to open the full-screen **Honest Vinted** menu. Every feature has a switch there with an explanation:
 
-* Prices: true checkout price, keep original price in grey, postage lookups, price-only mode
+* Prices: true checkout price, keep original price in grey, say "total" instead of "incl.", postage lookups, price-only mode
 * Feed: hide promoted listings
 * Privacy: block ads, block trackers
 * Appearance: Liquid Glass design

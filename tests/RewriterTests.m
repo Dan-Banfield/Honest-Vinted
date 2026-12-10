@@ -383,6 +383,21 @@ static void TestKeepItemPrice(void) {
     rw.keepItemPrice = NO;
 }
 
+static void TestRelabel(void) {
+    NSMutableDictionary *t = [[HVRewriter shared] mutableJSONFromData:[
+        @"{\"item_box_buyer_protection_fee_includes_title\":\"%{price} incl.\","
+         "\"item_box_buyer_protection_fee_pro_includes_title\":{\"one\":\"%{price} incl.\",\"other\":\"%{price} incl\"},"
+         "\"service_fee_title\":\"incl. fee\",\"nested\":{\"item_box_buyer_protection_fee_includes_title\":\"%{price} inclus\"}}"
+        dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([[HVRewriter shared] relabelInclIn:t] == 3, "three labels changed");
+    CHECK([t[@"item_box_buyer_protection_fee_includes_title"] isEqualToString:@"%{price} total"], "label = %s",
+          [t[@"item_box_buyer_protection_fee_includes_title"] UTF8String]);
+    CHECK([t[@"item_box_buyer_protection_fee_pro_includes_title"][@"other"] isEqualToString:@"%{price} total"], "plural form");
+    CHECK([t[@"service_fee_title"] isEqualToString:@"incl. fee"], "other keys untouched");
+    CHECK([t[@"nested"][@"item_box_buyer_protection_fee_includes_title"] isEqualToString:@"%{price} inclus"],
+          "other languages untouched");
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
@@ -402,6 +417,7 @@ int main(void) {
         TestBlocker();
         TestPromoted();
         TestKeepItemPrice();
+        TestRelabel();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;
