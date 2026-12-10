@@ -11,7 +11,7 @@ void HVDiagIncrement(NSString *key);
 /// Counts per-key sub-values, e.g. HVDiagCount(@"fallbackHTTP", @"404").
 void HVDiagCount(NSString *key, NSString *value);
 /// Records every request URL the protocol is asked about.
-void HVDiagSawRequest(NSURLRequest *request, BOOL accepted, NSString *reason);
+void HVDiagSawRequest(NSURLRequest *request, BOOL accepted, NSString *_Nullable reason);
 /// One line per handled response, newest kept.
 void HVDiagLogHandled(NSString *line);
 /// Keeps only the first value for `key`.

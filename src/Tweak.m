@@ -133,7 +133,7 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
     }
     NSString *method = request.HTTPMethod ?: @"GET";
     if (HVIsTranslationsRequest(url) && [method isEqualToString:@"GET"]) {
-        HVDiagSawRequest(request, YES, nil);
+        HVDiagSawRequest(request, YES, @"");
         return YES;
     }
     NSString *reason = nil;
