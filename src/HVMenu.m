@@ -16,6 +16,8 @@
 #import "HVDiagnostics.h"
 
 void HVClearPostageCache(void);
+void HVOpenOffline(UIViewController *from);
+void HVInstallOffline(UIWindow *window);
 
 #pragma mark - Style
 
@@ -128,6 +130,14 @@ static NSArray<HVSection *> *HVBuildSections(void) {
     badge.setter = ^(BOOL on) { HVDiagSetBadgeVisible(on); };
 
     return @[
+        HVMakeSection(@"Offline", @"Saved images stay on this device across sign-outs. Swipe left to delete before switching accounts. Check that your label is still valid.", @[
+            HVAction(@"Saved labels and listings",
+                @"To save a screen, hold two fingers still on it for one second, then confirm.",
+                NO, ^(UIViewController *from) { HVOpenOffline(from); }),
+            HVToggle(@"Automatically save QR codes",
+                @"Detects square QR images while Vinted is open. May include unrelated codes. Check Saved labels before going offline.",
+                @"HVAutoQR", NO, NO),
+        ]),
         HVMakeSection(@"Prices", @"Pull down on the feed to refresh it after changing these.", @[
             HVToggle(@"True checkout price",
                 @"Every listing shows what you'd pay right now: item price, buyer protection and the cheapest postage.",
@@ -438,6 +448,7 @@ static BOOL HVInstallOnVisibleTabBars(void) {
             HVFindTabBars(w, bars, 0);
             for (UITabBar *bar in bars) {
                 any = YES;
+                HVInstallOffline(w);
                 if (objc_getAssociatedObject(bar, &kHVHoldInstalled)) continue;
                 UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc]
                     initWithTarget:[HVTabBarHold shared] action:@selector(held:)];

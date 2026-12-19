@@ -145,3 +145,18 @@ defaults write lt.manodrabuziai.fr HonestVintedDisabled -bool YES
 ## Credits
 
 Built by [Dan Banfield](https://github.com/Dan-Banfield).
+
+## Offline labels and listings
+
+Hold Home and turn on **Automatically save QR codes** under Offline. Open a label online and leave it visible for several seconds. The detector checks square UIKit images and can save unrelated QR codes too. It can miss PDFs, web views, custom drawing and codes embedded in larger images. It keeps up to 50 automatic captures and stops adding new ones until you delete some.
+
+For a purchased listing or a missed label, hold two fingers still on the screen for one second and confirm **Save**. This saves only the visible screen. Repeat after scrolling if needed.
+
+**Before leaving home**, hold Home, open **Saved labels and listings** and check that the right code is readable. Saved images are local to this installation, excluded from backups and shared across Vinted sign-ins. Swipe left to delete each image before changing accounts. Saved codes cannot reflect cancellations or replacements.
+
+### iPhone smoke test
+
+1. With automatic saving off, try the two-finger gesture on a listing. Cancel once, then save. Check for one new screen.
+2. Enable automatic saving, view a QR label twice and check for one automatic copy of the same image.
+3. Enable airplane mode, restart Vinted and open both images through the Home menu. Verify the QR with a scanner.
+4. Delete both, reopen the library and verify they are gone.
