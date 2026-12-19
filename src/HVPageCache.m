@@ -14,10 +14,15 @@ BOOL HVPageRequest(NSURLRequest *request) {
         host = [NSRegularExpression regularExpressionWithPattern:
             @"(^|[.])vinted[.](com|net|co[.]uk|[a-z]{2}|com[.]au)$" options:0 error:nil];
         route = [NSRegularExpression regularExpressionWithPattern:
-            @"(^|/)(my_orders|orders|purchases|sales|transactions|conversations|msg_threads|"
+            @"(^|/)(my_orders|orders?|purchases?|sales|transactions?|conversations?|msg_threads|"
+             "bootstrap|startup|initialization|app_config|config|configuration|configurations|"
+             "feature_flags|features|experiments|country_settings|countries|locales|"
+             "profile|profiles|current_user|user_info|inbox|threads|order_management|"
+             "order_tracking|order_summary|sold_items|bought_items|shipping|parcels?|"
+             "home|homepage|feed|"
              "shipments|shipping_labels?|shipping_label_download|parcel_labels?|labels?|"
              "digital_labels?|qr_codes?|barcodes?|order_details|order_list|my_purchases)(/|[.]|$)"
-             "|/items/[0-9]+/?$|/users/(current|me)/?$" options:0 error:nil];
+             "|/items/[0-9]+/?$|/users/(current|me|[0-9]+)/?$" options:0 error:nil];
     });
     NSString *domain = url.host.lowercaseString;
     NSString *path = [url.path.lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@"_"] ?: @"";
@@ -52,8 +57,20 @@ static NSURL *HVPageFile(NSURLRequest *request) {
     if (!HVPageRequest(request)) return nil;
     NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
     NSString *cookie = [request valueForHTTPHeaderField:@"Cookie"];
-    if (!auth.length && ![cookie containsString:@"access_token_web="] &&
-        ![cookie containsString:@"_vinted_session="]) return nil;
+    // Ignore rotating analytics cookies. Keep actual session cookies in the key.
+    NSMutableArray *identity = [NSMutableArray array];
+    for (NSString *field in [cookie componentsSeparatedByString:@";"]) {
+        NSString *value = [field stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        for (NSString *prefix in @[@"access_token_web=", @"_vinted_session=", @"access_token="])
+            if ([value hasPrefix:prefix] && value.length > prefix.length) [identity addObject:value];
+    }
+    if (!auth.length && !identity.count) {
+        // Only explicitly public static metadata can be shared across sessions.
+        NSString *path = request.URL.path;
+        if (![path containsString:@"/public/"] ||
+            ![@[@"countries", @"locales", @"configuration", @"config"] containsObject:path.lastPathComponent]) return nil;
+    }
+    cookie = [[identity sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@";"];
     NSArray *parts = @[request.URL.absoluteString, auth ?: @"", cookie ?: @"",
         [request valueForHTTPHeaderField:@"Accept"] ?: @"", [request valueForHTTPHeaderField:@"Accept-Language"] ?: @""];
     NSData *key = [NSJSONSerialization dataWithJSONObject:parts options:0 error:nil];
@@ -88,20 +105,20 @@ static void HVTrimPages(void) {
     }
 }
 
-void HVStorePage(NSURLRequest *request, NSHTTPURLResponse *response, NSData *body) {
+BOOL HVStorePage(NSURLRequest *request, NSHTTPURLResponse *response, NSData *body) {
     NSURL *file = HVPageFile(request);
-    if (!file || response.statusCode == 304 || response.statusCode >= 500) return;
+    if (!file || response.statusCode == 304 || response.statusCode >= 500) return NO;
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm removeItemAtURL:file error:nil];
-    if (response.statusCode != 200 || !body.length || body.length > 8 * 1024 * 1024) return;
+    if (response.statusCode != 200 || !body.length || body.length > 8 * 1024 * 1024) return NO;
     NSString *type = [response valueForHTTPHeaderField:@"Content-Type"];
     NSString *mime = response.MIMEType.lowercaseString;
-    if (!type.length || !mime.length) return;
+    if (!type.length || !mime.length) return NO;
     if ([mime containsString:@"json"]) {
         id root = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
-        if (!root || ([root isKindOfClass:NSDictionary.class] && (root[@"error"] || root[@"errors"]))) return;
-    } else if (![mime hasPrefix:@"image/"] && ![mime isEqual:@"application/pdf"]) return;
-    if (![fm createDirectoryAtURL:HVPageFolder() withIntermediateDirectories:YES attributes:nil error:nil]) return;
+        if (!root || ([root isKindOfClass:NSDictionary.class] && (root[@"error"] || root[@"errors"]))) return NO;
+    } else if (![mime hasPrefix:@"image/"] && ![mime isEqual:@"application/pdf"]) return NO;
+    if (![fm createDirectoryAtURL:HVPageFolder() withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
     NSDictionary *page = @{@"date":NSDate.date, @"body":body, @"type":type};
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:page format:NSPropertyListBinaryFormat_v1_0
         options:0 error:nil];
@@ -109,7 +126,9 @@ void HVStorePage(NSURLRequest *request, NSHTTPURLResponse *response, NSData *bod
 #if TARGET_OS_IOS
     options |= NSDataWritingFileProtectionComplete;
 #endif
-    if ([data writeToURL:file options:options error:nil]) HVTrimPages();
+    if (![data writeToURL:file options:options error:nil]) return NO;
+    HVTrimPages();
+    return YES;
 }
 
 NSCachedURLResponse *HVReadPage(NSURLRequest *request) {
@@ -125,4 +144,9 @@ NSCachedURLResponse *HVReadPage(NSURLRequest *request) {
     NSHTTPURLResponse *http = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
         headerFields:@{@"Content-Type":page[@"type"], @"Content-Length":@(body.length).stringValue, @"Cache-Control":@"no-store"}];
     return [[NSCachedURLResponse alloc] initWithResponse:http data:body userInfo:nil storagePolicy:NSURLCacheStorageNotAllowed];
+}
+
+
+BOOL HVPageHasKey(NSURLRequest *request) {
+    return HVPageFile(request) != nil;
 }

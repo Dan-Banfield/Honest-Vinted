@@ -148,7 +148,7 @@ Built by [Dan Banfield](https://github.com/Dan-Banfield).
 
 ## Offline labels and listings
 
-**Load recent pages offline** is on by default. While connected, open My Orders, the order, its label and any purchased listing you need. Then use the same route in airplane mode. The tweak tries the network first and can replay matching authenticated GET responses on connection failures. Check order status and label validity online before travelling.
+**Load recent pages offline** is on by default. While connected, open My Orders, the order, its label and any purchased listing you need. Then use the same route in airplane mode. When iOS reports no connection the tweak checks saved pages immediately. Otherwise it tries the network first. It can also reuse selected startup responses and public configuration. Offline launch depends on Vinted issuing matching GET requests. Sign-in, token renewal and writes require connectivity. Check order status and label validity online before travelling.
 
 The cache includes supported order, conversation, label and item details, including private information. It uses iOS file protection, a 64 MB budget and a seven-day replay limit. Use **Clear offline pages** under Offline to remove it. Session changes, different URLs, external downloads, web views or an app connectivity check before a request can prevent replay. The image library remains an optional backup.
 
@@ -157,6 +157,10 @@ Hold Home and turn on **Automatically save QR codes** under Offline. Open a labe
 For a purchased listing or a missed label, hold two fingers still on the screen for one second and confirm **Save**. This saves only the visible screen. Repeat after scrolling if needed.
 
 **Before leaving home**, hold Home, open **Saved labels and listings** and check that the right code is readable. Saved images are local to this installation, excluded from backups and shared across Vinted sign-ins. Swipe left to delete each image before changing accounts. Saved codes cannot reflect cancellations or replacements.
+
+### Offline troubleshooting
+
+Hold three fingers on the screen for one second to open Honest Vinted even if the Home tab is unavailable. Choose **Offline → Copy offline trace** after reproducing a problem. The trace covers this launch only. It records connection changes, masked routes and cache outcomes. A saved response needs a matching request to be replayed. A connectivity check inside Vinted may prevent that request.
 
 ### iPhone smoke test
 

@@ -19,6 +19,51 @@
 #import "HVDiagnostics.h"
 #import "HVBlocker.h"
 #import "HVPageCache.h"
+#import <Network/Network.h>
+#import <stdatomic.h>
+
+static atomic_bool HVDisconnected;
+static NSMutableArray<NSString *> *HVEvents;
+
+// Never include raw paths, queries, headers, account IDs or bodies.
+static void HVEvent(NSURLRequest *request, NSString *event) {
+    if (!HVEvents) return;
+    NSMutableArray *parts = [NSMutableArray array];
+    static NSSet *words;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        words = [NSSet setWithArray:[@"api public v1 v2 v3 users me current orders order my_orders transactions purchases conversations items shipping shipping_labels shipping_label labels shipments profile inbox config configuration startup bootstrap home homepage feed flags features experiments translations oauth token checkout sales tracking qr_code parcels" componentsSeparatedByString:@" "]];
+    });
+    for (NSString *part in request.URL.pathComponents) {
+        if (![part isEqual:@"/"]) [parts addObject:[words containsObject:part] ? part : @"*"];
+    }
+    NSString *line = [NSString stringWithFormat:@"%@ %@ %@", event, request.HTTPMethod ?: @"",
+                      [parts componentsJoinedByString:@"/"]];
+    @synchronized (HVEvents) {
+        if ([HVEvents.lastObject isEqual:line]) return;
+        [HVEvents addObject:line];
+        if (HVEvents.count > 80) [HVEvents removeObjectAtIndex:0];
+    }
+}
+
+NSString *HVOfflineReport(void) {
+    @synchronized (HVEvents) {
+        return [@"Offline request trace\n" stringByAppendingString:[HVEvents componentsJoinedByString:@"\n"]];
+    }
+}
+
+static void HVMonitorConnection(void) {
+    HVEvents = [NSMutableArray array];
+    static nw_path_monitor_t monitor;
+    monitor = nw_path_monitor_create();
+    nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+        BOOL offline = nw_path_get_status(path) == nw_path_status_unsatisfied;
+        atomic_store(&HVDisconnected, offline);
+        HVEvent(nil, offline ? @"no network" : @"network available or pending");
+    });
+    nw_path_monitor_start(monitor);
+}
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
 static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
@@ -138,6 +183,7 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
         return YES;
     }
     if (HVPageRequest(request)) return YES;
+    if (HVIsVintedAPIHost(url.host) && atomic_load(&HVDisconnected)) HVEvent(request, @"outside cache");
     NSString *reason = nil;
     if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
     else if (![method isEqualToString:@"GET"]) reason = @"method";
@@ -500,8 +546,10 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         NSString *cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies ?: @[]][@"Cookie"];
         [cacheRequest setValue:cookie forHTTPHeaderField:@"Cookie"];
     }
-    BOOL itemPage = page && [req.URL.path.pathComponents containsObject:@"items"] &&
-        HVPathLooksRelevant(req.URL.path);
+    BOOL rewritePage = page && HVPathLooksRelevant(req.URL.path) &&
+        ([req.URL.path.pathComponents containsObject:@"items"] ||
+         [req.URL.path.pathComponents containsObject:@"homepage"] ||
+         [req.URL.path.pathComponents containsObject:@"feed"]);
     self.clientThread = [NSThread currentThread];
     NSMutableArray *modes = [NSMutableArray arrayWithObject:NSDefaultRunLoopMode];
     NSString *current = [[NSRunLoop currentRunLoop] currentMode];
@@ -509,12 +557,28 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     self.clientModes = modes;
     HVDiagIncrement(@"requestsIntercepted");
 
+    if (page) {
+        if (!HVPageHasKey(cacheRequest)) {
+            HVEvent(req, @"no session key");
+        } else if (atomic_load(&HVDisconnected)) {
+            NSCachedURLResponse *hit = HVReadPage(cacheRequest);
+            HVEvent(req, hit ? @"offline hit" : @"offline miss");
+            if (hit) {
+                HVDiagIncrement(@"offlinePageHits");
+                [self deliverResponse:hit.response data:hit.data error:nil];
+                return;
+            }
+        } else {
+            HVEvent(req, @"request");
+        }
+    }
     __block HVURLProtocol *strongSelf = self; // released once the result is delivered
     NSURLRequest *sent = [req copy];
     self.innerTask = [[HVURLProtocol innerSession] dataTaskWithRequest:req
                                                      completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (page && !response && HVPageOfflineError(error)) {
             NSCachedURLResponse *cached = HVReadPage(cacheRequest);
+            HVEvent(req, cached ? @"fallback hit" : @"fallback miss");
             HVDiagIncrement(cached ? @"offlinePageHits" : @"offlinePageMisses");
             if (cached) {
                 [strongSelf deliverResponse:cached.response data:cached.data error:nil];
@@ -526,7 +590,10 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
             NSURLResponse *outResponse = response;
             if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
                 NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-                if (page) HVStorePage(cacheRequest, http, body);
+                if (page) {
+                    BOOL saved = HVStorePage(cacheRequest, http, body);
+                    HVEvent(req, saved ? @"saved" : [NSString stringWithFormat:@"not saved HTTP %ld", (long)http.statusCode]);
+                }
                 // URLSession already decoded the body; drop encoding / stale length.
                 NSMutableDictionary *headers = [http.allHeaderFields mutableCopy];
                 for (NSString *k in http.allHeaderFields) {
@@ -551,7 +618,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
             strongSelf = nil;
         };
 
-        if ((page && !itemPage) || error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
+        if ((page && !rewritePage) || error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (translations) {
             finish(data, @"translations passthrough");
@@ -721,6 +788,7 @@ __attribute__((constructor)) static void HVInit(void) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 [[HVRewriter shared] loadShippingCacheFromURL:HVShippingCacheURL()];
             });
+            HVMonitorConnection();
             [NSURLProtocol registerClass:[HVURLProtocol class]]; // NSURLSession.sharedSession
             HVHookSessionFactories();                           // every other session
             HVDiagInstallOverlay(^NSDictionary *{ return [[HVRewriter shared] statsSnapshot]; });

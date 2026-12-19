@@ -16,6 +16,7 @@
 #import "HVDiagnostics.h"
 #import "HVPageCache.h"
 
+NSString *HVOfflineReport(void);
 void HVClearPostageCache(void);
 void HVOpenOffline(UIViewController *from);
 void HVInstallOffline(UIWindow *window);
@@ -135,6 +136,12 @@ static NSArray<HVSection *> *HVBuildSections(void) {
             HVToggle(@"Load recent pages offline",
                 @"Open orders and labels online first. When disconnected, Vinted can reuse recent orders, conversations, labels and item details for up to 7 days. Status may be outdated.",
                 @"HVDisablePages", YES, NO),
+            HVAction(@"Copy offline trace",
+                @"Copies recent connection events and masked request routes from this launch. Hold three fingers anywhere to open this menu during startup.",
+                NO, ^(UIViewController *from) {
+                    UIPasteboard.generalPasteboard.string = HVOfflineReport();
+                    HVToast(from, @"Offline trace copied");
+                }),
             HVAction(@"Clear offline pages", @"Removes cached responses. Saved images are separate.",
                 YES, ^(UIViewController *from) { HVClearPages(); HVToast(from, @"Offline pages cleared"); }),
             HVAction(@"Saved labels and listings",
@@ -423,6 +430,10 @@ static BOOL HVPointIsOnHomeTab(UITabBar *bar, CGPoint p) {
     return s;
 }
 
+- (void)windowHeld:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) HVPresentMenu(g.view);
+}
+
 - (void)held:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     UITabBar *bar = (UITabBar *)g.view;
@@ -450,6 +461,17 @@ static BOOL HVInstallOnVisibleTabBars(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            static char installed;
+            if (w.isKeyWindow && !objc_getAssociatedObject(w, &installed)) {
+                UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
+                    initWithTarget:[HVTabBarHold shared] action:@selector(windowHeld:)];
+                hold.numberOfTouchesRequired = 3;
+                hold.minimumPressDuration = 0.8;
+                hold.cancelsTouchesInView = NO;
+                hold.delegate = [HVTabBarHold shared];
+                [w addGestureRecognizer:hold];
+                objc_setAssociatedObject(w, &installed, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             NSMutableArray<UITabBar *> *bars = [NSMutableArray new];
             HVFindTabBars(w, bars, 0);
             for (UITabBar *bar in bars) {

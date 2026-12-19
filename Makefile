@@ -20,7 +20,7 @@ dylib-debug: $(BUILD)/$(NAME)-debug.dylib
 IOS_FLAGS = -arch arm64 -isysroot "$(IOS_SDK)" -miphoneos-version-min=$(MIN_IOS) \
 	-fobjc-arc -O2 $(WARN) -dynamiclib -DHV_BUILD='"$(BUILD_TAG)"' \
 	-install_name @rpath/$(NAME).dylib \
-	-framework Foundation -framework UIKit -framework CoreGraphics -framework Security -framework CoreText -framework CoreImage -framework QuartzCore
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework Security -framework CoreText -framework CoreImage -framework QuartzCore -framework Network
 
 $(BUILD)/$(NAME).dylib: $(SOURCES) src/HVRewriter.h src/HVDiagnostics.h src/HVBlocker.h src/HVPageCache.h
 	@mkdir -p $(BUILD)

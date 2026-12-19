@@ -471,6 +471,18 @@ static void TestOfflinePages(void) {
         r.URL = [NSURL URLWithString:[@"https://www.vinted.co.uk/api/v2/" stringByAppendingString:path]];
         CHECK(HVPageRequest(r), "navigation route");
     }
+    r.URL = [NSURL URLWithString:@"https://api.edge.vinted.com/api/v2/bootstrap"];
+    CHECK(HVPageRequest(r), "startup route");
+    [r setValue:nil forHTTPHeaderField:@"Authorization"];
+    CHECK(!HVPageHasKey(r), "no anonymous bootstrap");
+    [r setValue:@"_vinted_session=one; analytics=abc" forHTTPHeaderField:@"Cookie"];
+    CHECK(HVStorePage(r, ok, body), "save bootstrap");
+    [r setValue:@"analytics=xyz; _vinted_session=one" forHTTPHeaderField:@"Cookie"];
+    CHECK([HVReadPage(r).data isEqual:body], "analytics changes do not break replay");
+    [r setValue:@"_vinted_session=two" forHTTPHeaderField:@"Cookie"];
+    CHECK(!HVReadPage(r), "session switch");
+    r.URL = [NSURL URLWithString:@"https://api.edge.vinted.com/api/v2/users/current/payments"];
+    CHECK(!HVPageRequest(r), "exclude payment requests");
     r.URL = [NSURL URLWithString:@"https://notvinted.com/orders"];
     CHECK(!HVPageRequest(r), "untrusted host");
     CHECK(HVPageOfflineError([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]), "offline");
