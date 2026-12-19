@@ -148,6 +148,10 @@ Built by [Dan Banfield](https://github.com/Dan-Banfield).
 
 ## Offline labels and listings
 
+**Load recent pages offline** is on by default. While connected, open My Orders, the order, its label and any purchased listing you need. Then use the same route in airplane mode. The tweak tries the network first and can replay matching authenticated GET responses on connection failures. Check order status and label validity online before travelling.
+
+The cache includes supported order, conversation, label and item details, including private information. It uses iOS file protection, a 64 MB budget and a seven-day replay limit. Use **Clear offline pages** under Offline to remove it. Session changes, different URLs, external downloads, web views or an app connectivity check before a request can prevent replay. The image library remains an optional backup.
+
 Hold Home and turn on **Automatically save QR codes** under Offline. Open a label online and leave it visible for several seconds. The detector checks square UIKit images and can save unrelated QR codes too. It can miss PDFs, web views, custom drawing and codes embedded in larger images. It keeps up to 50 automatic captures and stops adding new ones until you delete some.
 
 For a purchased listing or a missed label, hold two fingers still on the screen for one second and confirm **Save**. This saves only the visible screen. Repeat after scrolling if needed.

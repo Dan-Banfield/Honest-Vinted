@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import "../src/HVRewriter.h"
 #import "../src/HVBlocker.h"
+#import "../src/HVPageCache.h"
 
 static int gFailures = 0;
 static int gChecks = 0;
@@ -446,9 +447,40 @@ static void TestTotalLabelOnlyForRewrittenAmounts(void) {
     CHECK(!Total(@"£7.70"), "no incl, nothing to change");
 }
 
+static void TestOfflinePages(void) {
+    NSURL *url = [NSURL URLWithString:@"https://api.edge.vinted.com/api/v2/transactions/123/shipping_label"];
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
+    [r setValue:@"Bearer test-a" forHTTPHeaderField:@"Authorization"];
+    NSData *body = [@"{\"label\":1}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:nil
+        headerFields:@{@"Content-Type":@"application/json", @"Set-Cookie":@"ignored"}];
+    CHECK(HVPageRequest(r), "label route");
+    HVStorePage(r, ok, body);
+    NSCachedURLResponse *hit = HVReadPage(r);
+    CHECK([hit.data isEqual:body], "label replay");
+    CHECK(![(NSHTTPURLResponse *)hit.response valueForHTTPHeaderField:@"Set-Cookie"], "no cookie replay");
+    [r setValue:@"Bearer test-b" forHTTPHeaderField:@"Authorization"];
+    CHECK(!HVReadPage(r), "different session");
+    [r setValue:@"Bearer test-a" forHTTPHeaderField:@"Authorization"];
+    r.HTTPMethod = @"POST";
+    CHECK(!HVReadPage(r), "never replay writes");
+    r.HTTPMethod = @"GET";
+    HVStorePage(r, [[NSHTTPURLResponse alloc] initWithURL:url statusCode:403 HTTPVersion:nil headerFields:nil], nil);
+    CHECK(!HVReadPage(r), "invalidate denied label");
+    for (NSString *path in @[@"orders", @"purchases", @"conversations/12", @"items/123"]) {
+        r.URL = [NSURL URLWithString:[@"https://www.vinted.co.uk/api/v2/" stringByAppendingString:path]];
+        CHECK(HVPageRequest(r), "navigation route");
+    }
+    r.URL = [NSURL URLWithString:@"https://notvinted.com/orders"];
+    CHECK(!HVPageRequest(r), "untrusted host");
+    CHECK(HVPageOfflineError([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]), "offline");
+    CHECK(!HVPageOfflineError([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]), "cancelled");
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
+        TestOfflinePages();
         TestCatalogue();
         TestOfferPriceUsedWhenLower();
         TestOfferUsesServerTotal();

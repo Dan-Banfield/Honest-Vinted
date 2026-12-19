@@ -18,6 +18,7 @@
 #import "HVRewriter.h"
 #import "HVDiagnostics.h"
 #import "HVBlocker.h"
+#import "HVPageCache.h"
 
 static NSString *const kHVHandledKey = @"HonestVintedHandled";
 static __thread BOOL gHVBuildingInnerConfig = NO; // per-thread: only our own inner session skips injection
@@ -136,6 +137,7 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
         HVDiagSawRequest(request, YES, @"");
         return YES;
     }
+    if (HVPageRequest(request)) return YES;
     NSString *reason = nil;
     if (!HVIsVintedAPIHost(url.host ?: @"")) reason = @"host";
     else if (![method isEqualToString:@"GET"]) reason = @"method";
@@ -489,6 +491,17 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         }
     }];
 
+    BOOL page = HVPageRequest(req);
+    // Snapshot cookie identity before starting the task, even if login changes in flight.
+    NSMutableURLRequest *cacheRequest = page ? [req mutableCopy] : nil;
+    if (page && req.HTTPShouldHandleCookies && ![req valueForHTTPHeaderField:@"Authorization"] &&
+        ![req valueForHTTPHeaderField:@"Cookie"]) {
+        NSArray *cookies = [NSHTTPCookieStorage.sharedHTTPCookieStorage cookiesForURL:req.URL];
+        NSString *cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies ?: @[]][@"Cookie"];
+        [cacheRequest setValue:cookie forHTTPHeaderField:@"Cookie"];
+    }
+    BOOL itemPage = page && [req.URL.path.pathComponents containsObject:@"items"] &&
+        HVPathLooksRelevant(req.URL.path);
     self.clientThread = [NSThread currentThread];
     NSMutableArray *modes = [NSMutableArray arrayWithObject:NSDefaultRunLoopMode];
     NSString *current = [[NSRunLoop currentRunLoop] currentMode];
@@ -500,10 +513,20 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     NSURLRequest *sent = [req copy];
     self.innerTask = [[HVURLProtocol innerSession] dataTaskWithRequest:req
                                                      completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (page && !response && HVPageOfflineError(error)) {
+            NSCachedURLResponse *cached = HVReadPage(cacheRequest);
+            HVDiagIncrement(cached ? @"offlinePageHits" : @"offlinePageMisses");
+            if (cached) {
+                [strongSelf deliverResponse:cached.response data:cached.data error:nil];
+                strongSelf = nil;
+                return;
+            }
+        }
         void (^finish)(NSData *, NSString *) = ^(NSData *body, NSString *note) {
             NSURLResponse *outResponse = response;
             if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
                 NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                if (page) HVStorePage(cacheRequest, http, body);
                 // URLSession already decoded the body; drop encoding / stale length.
                 NSMutableDictionary *headers = [http.allHeaderFields mutableCopy];
                 for (NSString *k in http.allHeaderFields) {
@@ -517,7 +540,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
                                                           statusCode:http.statusCode
                                                          HTTPVersion:@"HTTP/1.1"
                                                         headerFields:headers] ?: response;
-                HVDiagLogHandled([NSString stringWithFormat:@"%ld %@ %@ %luB %@", (long)http.statusCode,
+                if (!page) HVDiagLogHandled([NSString stringWithFormat:@"%ld %@ %@ %luB %@", (long)http.statusCode,
                                   HVDiagSafePath(http.URL),
                                   [http valueForHTTPHeaderField:@"Content-Type"] ?: @"-",
                                   (unsigned long)data.length, note ?: @""]);
@@ -528,7 +551,7 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
             strongSelf = nil;
         };
 
-        if (error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
+        if ((page && !itemPage) || error || ![response isKindOfClass:[NSHTTPURLResponse class]]) { finish(data, nil); return; }
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
         if (translations) {
             finish(data, @"translations passthrough");

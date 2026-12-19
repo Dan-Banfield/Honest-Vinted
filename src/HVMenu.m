@@ -14,6 +14,7 @@
 #import <CoreText/CoreText.h>
 #import <objc/runtime.h>
 #import "HVDiagnostics.h"
+#import "HVPageCache.h"
 
 void HVClearPostageCache(void);
 void HVOpenOffline(UIViewController *from);
@@ -131,6 +132,11 @@ static NSArray<HVSection *> *HVBuildSections(void) {
 
     return @[
         HVMakeSection(@"Offline", @"Saved images stay on this device across sign-outs. Swipe left to delete before switching accounts. Check that your label is still valid.", @[
+            HVToggle(@"Load recent pages offline",
+                @"Open orders and labels online first. When disconnected, Vinted can reuse recent orders, conversations, labels and item details for up to 7 days. Status may be outdated.",
+                @"HVDisablePages", YES, NO),
+            HVAction(@"Clear offline pages", @"Removes cached responses. Saved images are separate.",
+                YES, ^(UIViewController *from) { HVClearPages(); HVToast(from, @"Offline pages cleared"); }),
             HVAction(@"Saved labels and listings",
                 @"To save a screen, hold two fingers still on it for one second, then confirm.",
                 NO, ^(UIViewController *from) { HVOpenOffline(from); }),
